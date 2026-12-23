@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wayland-macro-daemon"
+version = "0.1.0"
+description = "Lightweight native Wayland input automation daemon using evdev and kdotool."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "evdev>=1.6.0",
+]
+
+[project.scripts]
+macro-daemon = "macro_daemon.main:cli_entrypoint"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
