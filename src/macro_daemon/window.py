@@ -1,26 +1,63 @@
-"""Async active-window watcher powered by kdotool."""
+"""Async active-window watcher and profile selector powered by kdotool."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+
+from macro_daemon.profiles import ResolvedProfile, select_active_profile
 
 LOGGER = logging.getLogger(__name__)
 
 
+async def _run_kdotool(*args: str, timeout_sec: float = 1.0) -> str | None:
+    """Run a kdotool command safely, killing it if it times out."""
+    proc: asyncio.subprocess.Process | None = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "kdotool",
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+    except asyncio.TimeoutError:
+        LOGGER.debug("kdotool %s timed out", " ".join(args))
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except ProcessLookupError:
+                pass
+        return None
+    except OSError as exc:
+        LOGGER.debug("kdotool query failed: %s", exc)
+        return None
+
+    if proc.returncode != 0:
+        return None
+    return stdout.decode("utf-8", errors="replace").strip()
+
+
 class WindowWatcher:
-    """Polls `kdotool getactivewindow getwindowname` and caches target window state."""
+    """Polls active window title/class via kdotool and selects the matching profile."""
 
     def __init__(
         self,
-        keywords: Iterable[str],
+        global_profile: ResolvedProfile,
+        window_profiles: Iterable[ResolvedProfile] = (),
         poll_interval_sec: float = 0.25,
+        on_profile_change: Callable[[ResolvedProfile], None] | None = None,
     ) -> None:
-        self._keywords: tuple[str, ...] = tuple(k.lower() for k in keywords)
+        self._global_profile = global_profile
+        self._window_profiles: tuple[ResolvedProfile, ...] = tuple(window_profiles)
         self._poll_interval_sec = poll_interval_sec
+        self._on_profile_change = on_profile_change
+
         self._active_title: str = ""
-        self._is_target: bool = False
+        self._active_class: str = ""
+        self._active_profile: ResolvedProfile = global_profile
         self._task: asyncio.Task[None] | None = None
 
     @property
@@ -28,44 +65,57 @@ class WindowWatcher:
         """Return the most recently observed active window title."""
         return self._active_title
 
-    def matches_title(self, title: str) -> bool:
-        """Return True if any configured keyword matches the title (case-insensitive)."""
-        lowered = title.lower()
-        return any(keyword in lowered for keyword in self._keywords)
+    @property
+    def active_class(self) -> str:
+        """Return the most recently observed active window class."""
+        return self._active_class
 
-    def is_target_active(self) -> bool:
-        """Return True if the cached active window matches target keywords."""
-        return self._is_target
+    @property
+    def active_profile(self) -> ResolvedProfile:
+        """Return the currently active resolved profile."""
+        return self._active_profile
 
-    async def refresh_once(self) -> bool:
-        """Query kdotool once and update cached window state."""
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "kdotool",
-                "getactivewindow",
-                "getwindowname",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=1.0)
-        except (OSError, asyncio.TimeoutError) as exc:
-            LOGGER.debug("kdotool query failed: %s", exc)
-            self._active_title = ""
-            self._is_target = False
-            return False
+    @property
+    def has_window_match(self) -> bool:
+        """Return True when a per-window profile (not global fallback) is active."""
+        return not self._active_profile.is_global
 
-        if proc.returncode != 0:
-            self._active_title = ""
-            self._is_target = False
-            return False
-
-        title = stdout.decode("utf-8", errors="replace").strip()
+    def update_window_state(self, title: str, window_class: str = "") -> ResolvedProfile:
+        """Update cached title/class and switch active profile if matched differently."""
         self._active_title = title
-        self._is_target = self.matches_title(title)
-        return self._is_target
+        self._active_class = window_class
+
+        next_profile = select_active_profile(
+            title=title,
+            window_class=window_class,
+            global_profile=self._global_profile,
+            window_profiles=self._window_profiles,
+        )
+        if next_profile.name != self._active_profile.name:
+            LOGGER.info(
+                "Switched profile: %s -> %s (title=%r, class=%r)",
+                self._active_profile.name,
+                next_profile.name,
+                title,
+                window_class,
+            )
+            self._active_profile = next_profile
+            if self._on_profile_change is not None:
+                self._on_profile_change(next_profile)
+        return self._active_profile
+
+    async def refresh_once(self) -> ResolvedProfile:
+        """Query kdotool for the active window title/class and update profile state."""
+        title_result, class_result = await asyncio.gather(
+            _run_kdotool("getactivewindow", "getwindowname"),
+            _run_kdotool("getactivewindow", "getwindowclassname"),
+        )
+        title = title_result or ""
+        window_class = class_result or ""
+        return self.update_window_state(title, window_class)
 
     async def _poll_loop(self) -> None:
-        """Continuously poll the active window title until cancelled."""
+        """Continuously poll the active window until cancelled."""
         while True:
             await self.refresh_once()
             await asyncio.sleep(self._poll_interval_sec)
