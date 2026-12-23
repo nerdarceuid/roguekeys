@@ -8,44 +8,44 @@ from collections.abc import Awaitable, Callable
 
 from evdev import UInput, ecodes
 
+from macro_daemon.devices import safe_write_key
+
 LOGGER = logging.getLogger(__name__)
 
 MacroHandler = Callable[[UInput, set[int]], Awaitable[None]]
 
 
-async def _tap_key(
+async def tap_key(
     uinput: UInput,
     pressed_keys: set[int],
     key_code: int,
     hold_sec: float = 0.03,
 ) -> None:
-    """Press and release a virtual key cleanly."""
-    uinput.write(ecodes.EV_KEY, key_code, 1)
-    uinput.syn()
-    pressed_keys.add(key_code)
+    """Press and release a virtual key cleanly, even if cancelled mid-sleep."""
+    if safe_write_key(uinput, key_code, 1):
+        pressed_keys.add(key_code)
     try:
         await asyncio.sleep(hold_sec)
     finally:
-        uinput.write(ecodes.EV_KEY, key_code, 0)
-        uinput.syn()
+        safe_write_key(uinput, key_code, 0)
         pressed_keys.discard(key_code)
 
 
 async def macro_r(uinput: UInput, pressed_keys: set[int]) -> None:
-    """Placeholder async macro hook for `r`."""
+    """Example async macro hook for `macro_r`."""
     LOGGER.debug("Executing macro_r")
-    await _tap_key(uinput, pressed_keys, ecodes.KEY_R)
+    await tap_key(uinput, pressed_keys, ecodes.KEY_R)
 
 
 async def macro_x(uinput: UInput, pressed_keys: set[int]) -> None:
-    """Placeholder async macro hook for `x`."""
+    """Example async macro hook for `macro_x`."""
     LOGGER.debug("Executing macro_x")
-    await _tap_key(uinput, pressed_keys, ecodes.KEY_X)
+    await tap_key(uinput, pressed_keys, ecodes.KEY_X)
 
 
-DEFAULT_MACROS: dict[int, MacroHandler] = {
-    ecodes.KEY_R: macro_r,
-    ecodes.KEY_X: macro_x,
+DEFAULT_MACROS: dict[str, MacroHandler] = {
+    "macro_r": macro_r,
+    "macro_x": macro_x,
 }
 
 
@@ -56,29 +56,30 @@ class MacroRunner:
         self,
         uinput: UInput,
         pressed_keys: set[int],
-        macros: dict[int, MacroHandler] | None = None,
+        macros: dict[str, MacroHandler] | None = None,
     ) -> None:
         self._uinput = uinput
         self._pressed_keys = pressed_keys
-        self._macros: dict[int, MacroHandler] = dict(macros or DEFAULT_MACROS)
+        self._macros: dict[str, MacroHandler] = dict(macros or DEFAULT_MACROS)
         self._active_tasks: set[asyncio.Task[None]] = set()
 
-    def trigger(self, key_code: int) -> bool:
-        """Launch the macro bound to key_code if one exists."""
-        handler = self._macros.get(key_code)
+    def trigger(self, macro_name: str) -> bool:
+        """Launch the macro bound to macro_name if one exists."""
+        handler = self._macros.get(macro_name)
         if handler is None:
+            LOGGER.warning("Macro %r is not registered in macros.py.", macro_name)
             return False
 
         task = asyncio.create_task(
             handler(self._uinput, self._pressed_keys),
-            name=f"macro-{key_code}",
+            name=f"macro-{macro_name}",
         )
         self._active_tasks.add(task)
         task.add_done_callback(self._active_tasks.discard)
         return True
 
     async def stop(self) -> None:
-        """Cancel all running macro tasks."""
+        """Cancel all running macro tasks and wait for clean release."""
         for task in list(self._active_tasks):
             task.cancel()
         if self._active_tasks:
