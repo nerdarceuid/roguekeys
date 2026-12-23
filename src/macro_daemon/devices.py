@@ -1,18 +1,30 @@
-"""Input device discovery, permission checks, and virtual UInput management."""
+"""Input device discovery, permission checks, grabbing, and virtual UInput management."""
 
 from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Iterable
 from pathlib import Path
 
 import evdev
-from evdev import UInput, ecodes
+from evdev import InputEvent, UInput, ecodes
+
+from macro_daemon.keys import VALID_EV_KEYS
 
 LOGGER = logging.getLogger(__name__)
 
 UINPUT_PATH = Path("/dev/uinput")
 INPUT_DIR = Path("/dev/input")
+
+_DEFAULT_REL_CODES: tuple[int, ...] = (
+    ecodes.REL_X,
+    ecodes.REL_Y,
+    ecodes.REL_HWHEEL,
+    ecodes.REL_WHEEL,
+    ecodes.REL_WHEEL_HI_RES,
+    ecodes.REL_HWHEEL_HI_RES,
+)
 
 
 def check_permissions() -> bool:
@@ -47,7 +59,11 @@ def check_permissions() -> bool:
 
 def _is_keyboard_or_mouse(device: evdev.InputDevice) -> bool:
     """Return True if the device exposes keyboard keys or mouse buttons."""
-    caps = device.capabilities(verbose=False)
+    try:
+        caps = device.capabilities(verbose=False)
+    except OSError as exc:
+        LOGGER.debug("Could not read capabilities for %s: %s", device.path, exc)
+        return False
     key_caps = set(caps.get(ecodes.EV_KEY, []))
     has_keyboard = ecodes.KEY_A in key_caps or ecodes.KEY_ENTER in key_caps
     has_mouse = ecodes.BTN_LEFT in key_caps
@@ -83,18 +99,106 @@ def discover_target_devices(virtual_device_name: str) -> list[evdev.InputDevice]
     return targets
 
 
-def create_virtual_device(virtual_device_name: str) -> UInput:
-    """Create a virtual UInput device capable of keyboard and mouse button injection."""
-    key_codes = [
-        code
-        for name, code in ecodes.ecodes.items()
-        if (name.startswith("KEY_") or name.startswith("BTN_")) and isinstance(code, int)
-    ]
-    capabilities: dict[int, list[int]] = {
-        ecodes.EV_KEY: sorted(set(key_codes)),
-        ecodes.EV_REL: [ecodes.REL_X, ecodes.REL_Y, ecodes.REL_WHEEL],
+def build_virtual_capabilities(
+    devices: Iterable[evdev.InputDevice] = (),
+    extra_key_codes: Iterable[int] = (),
+) -> dict[int, list[int]]:
+    """Build sanitized UInput capabilities from target devices and profile key codes.
+
+    Excludes invalid/sentinel codes (KEY_RESERVED, KEY_MAX, KEY_CNT) so libinput
+    and KDE Plasma classify the virtual keyboard/mouse cleanly.
+    """
+    key_codes: set[int] = {code for code in extra_key_codes if code in VALID_EV_KEYS}
+    rel_codes: set[int] = set(_DEFAULT_REL_CODES)
+
+    for dev in devices:
+        try:
+            caps = dev.capabilities(verbose=False)
+        except OSError:
+            continue
+        for code in caps.get(ecodes.EV_KEY, []):
+            if isinstance(code, int) and code in VALID_EV_KEYS:
+                key_codes.add(code)
+        for code in caps.get(ecodes.EV_REL, []):
+            if isinstance(code, int) and code >= 0:
+                rel_codes.add(code)
+
+    if not key_codes:
+        key_codes = set(VALID_EV_KEYS)
+
+    return {
+        ecodes.EV_KEY: sorted(key_codes),
+        ecodes.EV_REL: sorted(rel_codes),
     }
+
+
+def create_virtual_device(
+    virtual_device_name: str,
+    devices: Iterable[evdev.InputDevice] = (),
+    extra_key_codes: Iterable[int] = (),
+) -> UInput:
+    """Create a virtual UInput device capable of keyboard and mouse event injection."""
+    capabilities = build_virtual_capabilities(devices=devices, extra_key_codes=extra_key_codes)
     return UInput(events=capabilities, name=virtual_device_name)
+
+
+def grab_devices(devices: Iterable[evdev.InputDevice]) -> list[evdev.InputDevice]:
+    """Exclusively grab all target devices, rolling back already-grabbed ones on error."""
+    grabbed: list[evdev.InputDevice] = []
+    try:
+        for dev in devices:
+            dev.grab()
+            grabbed.append(dev)
+            LOGGER.info("Grabbed %s (%s)", dev.path, dev.name)
+    except OSError:
+        ungrab_devices(grabbed)
+        raise
+    return grabbed
+
+
+def ungrab_devices(devices: Iterable[evdev.InputDevice]) -> None:
+    """Safely ungrab all devices, ignoring disconnects so every device gets released."""
+    for dev in devices:
+        try:
+            dev.ungrab()
+            LOGGER.info("Ungrabbed %s (%s)", dev.path, dev.name)
+        except OSError as exc:
+            LOGGER.debug("Could not ungrab %s: %s", getattr(dev, "path", "?"), exc)
+
+
+def safe_write_key(uinput: UInput, key_code: int, value: int, *, syn: bool = True) -> bool:
+    """Write an EV_KEY event to UInput safely, returning False if writing fails."""
+    try:
+        uinput.write(ecodes.EV_KEY, key_code, value)
+        if syn:
+            uinput.syn()
+        return True
+    except OSError as exc:
+        LOGGER.debug("Failed to write EV_KEY (%s, %s): %s", key_code, value, exc)
+        return False
+
+
+def forward_event(uinput: UInput, event: InputEvent) -> bool:
+    """Forward a raw evdev event through UInput safely."""
+    try:
+        if event.type == ecodes.EV_SYN:
+            if event.code == ecodes.SYN_REPORT:
+                uinput.syn()
+            return True
+        if event.type == ecodes.EV_MSC:
+            # Skip hardware scan codes during pass-through.
+            return True
+        uinput.write(event.type, event.code, event.value)
+        return True
+    except OSError as exc:
+        LOGGER.debug(
+            "Failed to forward event (type=%s code=%s value=%s): %s",
+            event.type,
+            event.code,
+            event.value,
+            exc,
+        )
+        return False
 
 
 def release_all_keys(uinput: UInput, pressed_keys: set[int]) -> None:
@@ -102,7 +206,13 @@ def release_all_keys(uinput: UInput, pressed_keys: set[int]) -> None:
     if not pressed_keys:
         return
 
+    wrote_any = False
     for key_code in list(pressed_keys):
-        uinput.write(ecodes.EV_KEY, key_code, 0)
-    uinput.syn()
+        if safe_write_key(uinput, key_code, 0, syn=False):
+            wrote_any = True
+    if wrote_any:
+        try:
+            uinput.syn()
+        except OSError as exc:
+            LOGGER.debug("Failed to sync after releasing keys: %s", exc)
     pressed_keys.clear()
