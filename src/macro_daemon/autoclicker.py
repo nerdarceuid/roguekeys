@@ -1,4 +1,4 @@
-"""Autoclicker module with toggle state, held-left-button rapid click, and notifier."""
+"""Configurable rapid-click / rapid-fire module with non-blocking notifications."""
 
 from __future__ import annotations
 
@@ -8,7 +8,8 @@ from typing import Protocol
 
 from evdev import InputEvent, UInput, ecodes
 
-from macro_daemon.window import WindowWatcher
+from macro_daemon.devices import safe_write_key
+from macro_daemon.profiles import ResolvedAutoclickerRule
 
 LOGGER = logging.getLogger(__name__)
 
@@ -32,11 +33,12 @@ class LoggingNotifier:
         if not self._use_notify_send:
             return
 
+        proc: asyncio.subprocess.Process | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 "notify-send",
                 "-a",
-                "Wayland Macro Daemon",
+                "Wayland AutoHotkey Daemon",
                 "-t",
                 "1500",
                 title,
@@ -45,69 +47,173 @@ class LoggingNotifier:
                 stderr=asyncio.subprocess.DEVNULL,
             )
             await asyncio.wait_for(proc.wait(), timeout=1.0)
-        except (OSError, asyncio.TimeoutError):
-            LOGGER.debug("notify-send unavailable or timed out.")
+        except asyncio.TimeoutError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except ProcessLookupError:
+                    pass
+            LOGGER.debug("notify-send timed out.")
+        except OSError:
+            LOGGER.debug("notify-send unavailable.")
 
 
 class Autoclicker:
-    """Toggles via XButton2/MButton and rapid-clicks while LButton is held."""
+    """Configurable toggle + held-trigger rapid-click loop scoped to the active profile."""
 
     def __init__(
         self,
         uinput: UInput,
-        window_watcher: WindowWatcher,
-        toggle_keys: tuple[int, ...],
-        trigger_key: int = ecodes.BTN_LEFT,
-        cps: float = 14.0,
+        rule: ResolvedAutoclickerRule | None = None,
         notifier: StatusNotifier | None = None,
+        pressed_keys: set[int] | None = None,
     ) -> None:
         self._uinput = uinput
-        self._window_watcher = window_watcher
-        self._toggle_keys = set(toggle_keys)
-        self._trigger_key = trigger_key
-        self._interval = 1.0 / max(cps, 1.0)
         self._notifier = notifier or LoggingNotifier(use_notify_send=True)
+        self._pressed_keys = pressed_keys if pressed_keys is not None else set()
 
+        self._rule: ResolvedAutoclickerRule | None = None
+        self._suspended = False
         self._enabled = False
         self._trigger_held = False
+        self._suppressed_trigger_key: int | None = None
+        self._consumed_toggles: set[int] = set()
         self._click_task: asyncio.Task[None] | None = None
+        self._notify_tasks: set[asyncio.Task[None]] = set()
+
+        self.set_rule(rule)
 
     @property
     def enabled(self) -> bool:
         """Return True if the autoclicker toggle is currently ON."""
         return self._enabled
 
-    async def handle_event(self, event: InputEvent) -> None:
-        """Process a raw EV_KEY event for autoclicker toggle or trigger state."""
-        if event.type != ecodes.EV_KEY:
+    @property
+    def active_rule(self) -> ResolvedAutoclickerRule | None:
+        """Return the currently bound profile autoclicker rule."""
+        return self._rule
+
+    def _emit_notification(self, title: str, message: str) -> None:
+        """Schedule a notification without blocking the input event loop."""
+        if self._rule is not None and not self._rule.notify:
+            LOGGER.info("[%s] %s", title, message)
             return
 
-        if event.code in self._toggle_keys and event.value == 1:
+        task = asyncio.create_task(
+            self._notifier.notify(title, message),
+            name="status-notify",
+        )
+        self._notify_tasks.add(task)
+        task.add_done_callback(self._notify_tasks.discard)
+
+    def set_rule(self, rule: ResolvedAutoclickerRule | None) -> None:
+        """Update the active autoclicker rule (e.g., after a profile switch)."""
+        if rule is not None and rule.cps <= 0:
+            raise ValueError(f"Autoclicker cps must be > 0 (got {rule.cps!r}).")
+
+        if rule == self._rule:
+            return
+
+        self._rule = rule
+        if rule is None or not rule.enabled:
+            self._enabled = False
+            self._cancel_click_task()
+        elif self._trigger_held and self._enabled and not self._suspended:
+            self._start_clicking()
+
+    def set_suspended(self, suspended: bool) -> None:
+        """Pause/resume rapid clicking when the global suspend hotkey is toggled."""
+        self._suspended = suspended
+        if suspended:
+            self._cancel_click_task()
+        elif self._enabled and self._trigger_held and self._rule is not None and self._rule.enabled:
+            self._start_clicking()
+
+    def handle_event(self, event: InputEvent) -> bool:
+        """Process a raw EV_KEY event.
+
+        Returns True if the event was consumed by the autoclicker and should NOT
+        be forwarded through pass-through.
+        """
+        if event.type != ecodes.EV_KEY:
+            return False
+
+        # Ensure consumed toggle releases/repeats are never leaked even after rule switch.
+        if event.code in self._consumed_toggles and event.value in (0, 2):
+            if event.value == 0:
+                self._consumed_toggles.discard(event.code)
+            return True
+
+        rule = self._rule
+        # Always swallow release/repeat of a suppressed trigger key even after a rule change.
+        if self._suppressed_trigger_key is not None and event.code == self._suppressed_trigger_key:
+            if event.value == 0:
+                self._trigger_held = False
+                self._suppressed_trigger_key = None
+                self._cancel_click_task()
+                return True
+            if event.value == 2:
+                return True
+
+        if rule is None or not rule.enabled:
+            return False
+
+        if self._suspended:
+            if event.code == rule.trigger_key and event.value == 0:
+                self._trigger_held = False
+            return False
+
+        if event.code in rule.toggle_keys and event.value == 1:
             self._enabled = not self._enabled
             state_label = "ON" if self._enabled else "OFF"
-            await self._notifier.notify("Autoclicker", f"Autoclicker {state_label}")
+            self._emit_notification("Autoclicker", f"Autoclicker {state_label}")
             if not self._enabled:
-                await self._stop_clicking()
+                self._cancel_click_task()
             elif self._trigger_held:
                 self._start_clicking()
-            return
 
-        if event.code == self._trigger_key:
+            if rule.consume_toggle:
+                self._consumed_toggles.add(event.code)
+                return True
+            return False
+
+        if event.code == rule.trigger_key:
             if event.value == 1:
                 self._trigger_held = True
                 if self._enabled:
+                    self._suppressed_trigger_key = event.code
                     self._start_clicking()
-            elif event.value == 0:
+                    return True
+                return False
+
+            if event.value == 2:
+                return self._suppressed_trigger_key == event.code
+
+            if event.value == 0:
                 self._trigger_held = False
-                await self._stop_clicking()
+                self._cancel_click_task()
+                return False
+
+        return False
 
     def _start_clicking(self) -> None:
         """Start the rapid-click background task if not already running."""
+        if self._rule is None or not self._rule.enabled:
+            return
         if self._click_task is None or self._click_task.done():
-            self._click_task = asyncio.create_task(self._click_loop(), name="autoclicker-loop")
+            self._click_task = asyncio.create_task(
+                self._click_loop(self._rule.trigger_key, self._rule.cps),
+                name="autoclicker-loop",
+            )
+
+    def _cancel_click_task(self) -> None:
+        """Cancel the active click task immediately (release runs in its finally block)."""
+        if self._click_task is not None and not self._click_task.done():
+            self._click_task.cancel()
 
     async def _stop_clicking(self) -> None:
-        """Stop the rapid-click background task."""
+        """Cancel the rapid-click task and wait for clean exit."""
         if self._click_task is not None and not self._click_task.done():
             self._click_task.cancel()
             try:
@@ -116,22 +222,36 @@ class Autoclicker:
                 pass
         self._click_task = None
 
-    async def _click_loop(self) -> None:
-        """Emit rapid left-clicks while enabled, held, and target window is active."""
-        half_period = self._interval / 2.0
-        while self._enabled and self._trigger_held:
-            if self._window_watcher.is_target_active():
-                self._uinput.write(ecodes.EV_KEY, self._trigger_key, 1)
-                self._uinput.syn()
+    async def _click_loop(self, trigger_key: int, cps: float) -> None:
+        """Emit balanced rapid clicks, releasing trigger_key cleanly on cancellation."""
+        half_period = 1.0 / (cps * 2.0)
+        button_down = False
+        try:
+            while self._enabled and self._trigger_held and not self._suspended:
+                if safe_write_key(self._uinput, trigger_key, 1):
+                    button_down = True
+                    self._pressed_keys.add(trigger_key)
                 await asyncio.sleep(half_period)
-                self._uinput.write(ecodes.EV_KEY, self._trigger_key, 0)
-                self._uinput.syn()
+                if button_down:
+                    safe_write_key(self._uinput, trigger_key, 0)
+                    button_down = False
+                    self._pressed_keys.discard(trigger_key)
                 await asyncio.sleep(half_period)
-            else:
-                await asyncio.sleep(0.05)
+        finally:
+            if button_down:
+                safe_write_key(self._uinput, trigger_key, 0)
+                self._pressed_keys.discard(trigger_key)
 
     async def stop(self) -> None:
-        """Cleanly stop any active clicking loop."""
+        """Cleanly stop clicking and cancel any pending notification tasks."""
         self._enabled = False
         self._trigger_held = False
+        self._suppressed_trigger_key = None
+        self._consumed_toggles.clear()
         await self._stop_clicking()
+
+        for task in list(self._notify_tasks):
+            task.cancel()
+        if self._notify_tasks:
+            await asyncio.gather(*self._notify_tasks, return_exceptions=True)
+        self._notify_tasks.clear()
