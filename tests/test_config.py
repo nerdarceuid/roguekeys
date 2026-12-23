@@ -1,7 +1,8 @@
-"""Validation tests for config schema, key mappings, and core state logic."""
+"""Validation and unit tests for keys, profiles, grabbing, remapper, and autoclicker."""
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import unittest
 from pathlib import Path
@@ -16,93 +17,326 @@ for path in (str(PROJECT_ROOT), str(SRC_DIR)):
         sys.path.insert(0, path)
 
 import config  # noqa: E402
+from macro_daemon.autoclicker import Autoclicker  # noqa: E402
+from macro_daemon.devices import (  # noqa: E402
+    build_virtual_capabilities,
+    grab_devices,
+    release_all_keys,
+)
+from macro_daemon.keys import VALID_EV_KEYS, is_valid_ev_key, resolve_key  # noqa: E402
 from macro_daemon.macros import DEFAULT_MACROS, MacroRunner  # noqa: E402
+from macro_daemon.profiles import (  # noqa: E402
+    AutoclickerRule,
+    ProfileConfig,
+    WindowMatcher,
+    resolve_profile,
+    validate_and_resolve_profiles,
+)
 from macro_daemon.remapper import Remapper  # noqa: E402
 from macro_daemon.window import WindowWatcher  # noqa: E402
 
 
-class TestConfigSchema(unittest.TestCase):
-    """Validate config.py constants, key codes, and intervals."""
+def _ev(code: int, value: int, event_type: int = ecodes.EV_KEY) -> MagicMock:
+    return MagicMock(type=event_type, code=code, value=value)
 
-    def test_virtual_device_name_non_empty(self) -> None:
-        self.assertIsInstance(config.VIRTUAL_DEVICE_NAME, str)
-        self.assertTrue(len(config.VIRTUAL_DEVICE_NAME.strip()) > 0)
 
-    def test_window_keywords_and_poll_interval(self) -> None:
-        self.assertGreater(len(config.TARGET_WINDOW_KEYWORDS), 0)
-        self.assertIn("sober", config.TARGET_WINDOW_KEYWORDS)
-        self.assertIn("roblox", config.TARGET_WINDOW_KEYWORDS)
+class TestKeyResolution(unittest.TestCase):
+    """Validate ergonomic key parsing and rejection of bad keys."""
+
+    def test_aliases_and_ecodes(self) -> None:
+        self.assertEqual(resolve_key("capslock"), ecodes.KEY_CAPSLOCK)
+        self.assertEqual(resolve_key("ESC"), ecodes.KEY_ESC)
+        self.assertEqual(resolve_key("xbutton2"), ecodes.BTN_EXTRA)
+        self.assertEqual(resolve_key("mbutton"), ecodes.BTN_MIDDLE)
+        self.assertEqual(resolve_key("lbutton"), ecodes.BTN_LEFT)
+        self.assertEqual(resolve_key("KEY_F3"), ecodes.KEY_F3)
+        self.assertEqual(resolve_key(ecodes.KEY_A), ecodes.KEY_A)
+
+    def test_invalid_keys_rejected(self) -> None:
+        for bad in ("", "not_a_real_key", True, False, 0, ecodes.KEY_MAX, -1):
+            with self.assertRaises(ValueError):
+                resolve_key(bad)  # type: ignore[arg-type]
+
+    def test_valid_ev_keys_excludes_sentinels(self) -> None:
+        self.assertFalse(is_valid_ev_key(ecodes.KEY_RESERVED))
+        self.assertFalse(is_valid_ev_key(ecodes.KEY_MAX))
+        self.assertIn(ecodes.KEY_A, VALID_EV_KEYS)
+        self.assertIn(ecodes.BTN_LEFT, VALID_EV_KEYS)
+
+
+class TestConfigAndProfiles(unittest.TestCase):
+    """Validate config.py schema and profile validation rules."""
+
+    def test_default_config_validates(self) -> None:
         self.assertGreater(config.WINDOW_POLL_INTERVAL_SEC, 0.0)
+        resolve_key(config.SUSPEND_KEY)
+        global_profile, window_profiles = validate_and_resolve_profiles(
+            config.GLOBAL_PROFILE,
+            config.WINDOW_PROFILES,
+        )
+        self.assertTrue(global_profile.is_global)
+        self.assertGreaterEqual(len(window_profiles), 1)
+        for profile in (global_profile, *window_profiles):
+            for macro_name in profile.macro_bindings.values():
+                self.assertIn(macro_name, DEFAULT_MACROS)
 
-    def test_autoclicker_config_valid(self) -> None:
-        self.assertGreater(config.AUTOCLICKER.cps, 0.0)
-        self.assertIn(ecodes.BTN_EXTRA, config.AUTOCLICKER.toggle_keys)
-        self.assertIn(ecodes.BTN_MIDDLE, config.AUTOCLICKER.toggle_keys)
-        self.assertEqual(config.AUTOCLICKER.trigger_key, ecodes.BTN_LEFT)
+    def test_window_profile_requires_matcher(self) -> None:
+        with self.assertRaises(ValueError):
+            resolve_profile(ProfileConfig(name="empty-matcher"), is_global=False)
 
-    def test_remapper_key_codes_valid(self) -> None:
-        self.assertEqual(config.REMAPPER.suspend_key, ecodes.KEY_F3)
-        expected_placeholders = {
-            ecodes.KEY_T,
-            ecodes.KEY_E,
-            ecodes.KEY_C,
-            ecodes.KEY_N,
-            ecodes.KEY_Z,
-        }
-        self.assertTrue(expected_placeholders.issubset(config.REMAPPER.key_remaps.keys()))
-        for src, dst in config.REMAPPER.key_remaps.items():
-            self.assertIsInstance(src, int)
-            self.assertIsInstance(dst, int)
-            self.assertIn(src, ecodes.KEY)
-            self.assertIn(dst, ecodes.KEY)
+    def test_invalid_regex_rejected(self) -> None:
+        bad = ProfileConfig(
+            name="bad-regex",
+            matcher=WindowMatcher(title_regex="[unclosed"),
+        )
+        with self.assertRaises(ValueError):
+            resolve_profile(bad, is_global=False)
 
-    def test_macro_triggers_registered(self) -> None:
-        self.assertIn(ecodes.KEY_R, config.REMAPPER.macro_triggers)
-        self.assertIn(ecodes.KEY_X, config.REMAPPER.macro_triggers)
-        for trigger in config.REMAPPER.macro_triggers:
-            self.assertIn(trigger, DEFAULT_MACROS)
+    def test_invalid_cps_rejected(self) -> None:
+        bad = ProfileConfig(
+            name="bad-cps",
+            autoclicker=AutoclickerRule(enabled=True, cps=0),
+        )
+        with self.assertRaises(ValueError):
+            resolve_profile(bad, is_global=True)
+
+    def test_duplicate_profile_names_rejected(self) -> None:
+        global_p = ProfileConfig(name="shared")
+        win_p = ProfileConfig(name="shared", matcher=WindowMatcher(title_substrings=("firefox",)))
+        with self.assertRaises(ValueError):
+            validate_and_resolve_profiles(global_p, (win_p,))
 
 
-class TestWindowAndRemapperLogic(unittest.TestCase):
-    """Verify WindowWatcher matching and Remapper suspend/chat state transitions."""
+class TestWindowAndRemapper(unittest.TestCase):
+    """Verify profile switching, grab pass-through, and stuck-key prevention."""
 
-    def test_window_title_matching(self) -> None:
-        watcher = WindowWatcher(config.TARGET_WINDOW_KEYWORDS)
-        self.assertTrue(watcher.matches_title("Sober"))
-        self.assertTrue(watcher.matches_title("Roblox - Sober"))
-        self.assertFalse(watcher.matches_title("Mozilla Firefox"))
+    def _make_profiles(self):
+        global_p = resolve_profile(
+            ProfileConfig(name="global", key_remaps={"capslock": "esc"}),
+            is_global=True,
+        )
+        editor_p = resolve_profile(
+            ProfileConfig(
+                name="editor",
+                matcher=WindowMatcher(title_regex=r"neovim|vscode", class_substrings=("code",)),
+                key_remaps={"t": "y"},
+                suppressed_keys=("f9",),
+                macro_bindings={"r": "macro_r"},
+                pause_open_keys=("slash", "enter"),
+                pause_close_keys=("enter", "esc"),
+            ),
+            is_global=False,
+        )
+        return global_p, editor_p
 
-    def test_f3_suspend_and_chat_pause(self) -> None:
+    def test_window_watcher_profile_switching(self) -> None:
+        global_p, editor_p = self._make_profiles()
+        changes: list[str] = []
+        watcher = WindowWatcher(
+            global_profile=global_p,
+            window_profiles=(editor_p,),
+            on_profile_change=lambda p: changes.append(p.name),
+        )
+        self.assertEqual(watcher.active_profile.name, "global")
+
+        watcher.update_window_state("main.py - VSCode", "Code")
+        self.assertEqual(watcher.active_profile.name, "editor")
+        self.assertTrue(watcher.has_window_match)
+
+        watcher.update_window_state("Mozilla Firefox", "firefox")
+        self.assertEqual(watcher.active_profile.name, "global")
+        self.assertEqual(changes, ["editor", "global"])
+
+    def test_remap_repeat_and_release_across_suspend(self) -> None:
+        global_p, editor_p = self._make_profiles()
         uinput = MagicMock()
-        watcher = WindowWatcher(config.TARGET_WINDOW_KEYWORDS)
-        watcher._is_target = True  # noqa: SLF001
         pressed: set[int] = set()
         runner = MacroRunner(uinput=uinput, pressed_keys=pressed)
         remapper = Remapper(
             uinput=uinput,
-            window_watcher=watcher,
+            profile=editor_p,
             macro_runner=runner,
             pressed_keys=pressed,
-            suspend_key=config.REMAPPER.suspend_key,
-            chat_open_keys=config.REMAPPER.chat_open_keys,
-            chat_close_keys=config.REMAPPER.chat_close_keys,
-            key_remaps={ecodes.KEY_T: ecodes.KEY_Y},
-            macro_triggers=config.REMAPPER.macro_triggers,
+            suspend_key=ecodes.KEY_F3,
+            grab_enabled=True,
         )
 
-        # Open chat with '/'
-        remapper.handle_event(MagicMock(type=ecodes.EV_KEY, code=ecodes.KEY_SLASH, value=1))
-        self.assertTrue(remapper.in_chat)
+        # Press T -> emits Y down
+        self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_T, 1)))
+        uinput.write.assert_called_with(ecodes.EV_KEY, ecodes.KEY_Y, 1)
+        self.assertIn(ecodes.KEY_Y, pressed)
 
-        # Close chat with Esc
-        remapper.handle_event(MagicMock(type=ecodes.EV_KEY, code=ecodes.KEY_ESC, value=1))
-        self.assertFalse(remapper.in_chat)
+        # Repeat T -> emits Y repeat
+        self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_T, 2)))
+        uinput.write.assert_called_with(ecodes.EV_KEY, ecodes.KEY_Y, 2)
 
-        # Toggle suspend with F3
-        remapper.handle_event(MagicMock(type=ecodes.EV_KEY, code=ecodes.KEY_F3, value=1))
+        # Suspend with F3 and switch profile while T is still held!
+        self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_F3, 1)))
         self.assertTrue(remapper.suspended)
-        remapper.handle_event(MagicMock(type=ecodes.EV_KEY, code=ecodes.KEY_F3, value=1))
-        self.assertFalse(remapper.suspended)
+        remapper.set_profile(global_p)
+
+        # Releasing T MUST still release Y (no stuck key)!
+        self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_T, 0)))
+        uinput.write.assert_called_with(ecodes.EV_KEY, ecodes.KEY_Y, 0)
+        self.assertNotIn(ecodes.KEY_Y, pressed)
+
+    def test_pause_keys_pass_through_when_grabbing(self) -> None:
+        _, editor_p = self._make_profiles()
+        uinput = MagicMock()
+        pressed: set[int] = set()
+        runner = MacroRunner(uinput=uinput, pressed_keys=pressed)
+        remapper = Remapper(
+            uinput=uinput,
+            profile=editor_p,
+            macro_runner=runner,
+            pressed_keys=pressed,
+            grab_enabled=True,
+        )
+
+        # Open chat with '/' — must pause AND forward '/' to the app
+        consumed = remapper.handle_event(_ev(ecodes.KEY_SLASH, 1))
+        self.assertFalse(consumed)
+        self.assertTrue(remapper.in_pause)
+        uinput.write.assert_called_with(ecodes.EV_KEY, ecodes.KEY_SLASH, 1)
+
+        # While paused, T passes through un-remapped
+        remapper.handle_event(_ev(ecodes.KEY_T, 1))
+        uinput.write.assert_called_with(ecodes.EV_KEY, ecodes.KEY_T, 1)
+
+        # Close chat with Esc — must resume AND forward Esc
+        consumed = remapper.handle_event(_ev(ecodes.KEY_ESC, 1))
+        self.assertFalse(consumed)
+        self.assertFalse(remapper.in_pause)
+        uinput.write.assert_called_with(ecodes.EV_KEY, ecodes.KEY_ESC, 1)
+
+    def test_no_grab_does_not_duplicate_unmapped_keys(self) -> None:
+        _, editor_p = self._make_profiles()
+        uinput = MagicMock()
+        pressed: set[int] = set()
+        runner = MacroRunner(uinput=uinput, pressed_keys=pressed)
+        remapper = Remapper(
+            uinput=uinput,
+            profile=editor_p,
+            macro_runner=runner,
+            pressed_keys=pressed,
+            grab_enabled=False,
+        )
+
+        self.assertFalse(remapper.handle_event(_ev(ecodes.KEY_A, 1)))
+        uinput.write.assert_not_called()
+
+    def test_suppressed_key_swallows_press_and_release(self) -> None:
+        _, editor_p = self._make_profiles()
+        uinput = MagicMock()
+        pressed: set[int] = set()
+        runner = MacroRunner(uinput=uinput, pressed_keys=pressed)
+        remapper = Remapper(
+            uinput=uinput,
+            profile=editor_p,
+            macro_runner=runner,
+            pressed_keys=pressed,
+            grab_enabled=True,
+        )
+
+        self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_F9, 1)))
+        self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_F9, 2)))
+        self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_F9, 0)))
+        uinput.write.assert_not_called()
+
+
+class TestDevicesSafety(unittest.TestCase):
+    """Verify grab rollback, capability sanitization, and safe key release."""
+
+    def test_build_virtual_capabilities_excludes_invalid_codes(self) -> None:
+        fake_dev = MagicMock()
+        fake_dev.capabilities.return_value = {
+            ecodes.EV_KEY: [ecodes.KEY_RESERVED, ecodes.KEY_A, ecodes.KEY_MAX],
+            ecodes.EV_REL: [ecodes.REL_X, ecodes.REL_Y],
+        }
+        caps = build_virtual_capabilities([fake_dev], extra_key_codes=[ecodes.KEY_ESC, ecodes.KEY_MAX])
+        self.assertIn(ecodes.KEY_A, caps[ecodes.EV_KEY])
+        self.assertIn(ecodes.KEY_ESC, caps[ecodes.EV_KEY])
+        self.assertNotIn(ecodes.KEY_RESERVED, caps[ecodes.EV_KEY])
+        self.assertNotIn(ecodes.KEY_MAX, caps[ecodes.EV_KEY])
+
+    def test_grab_devices_rolls_back_on_error(self) -> None:
+        dev1 = MagicMock(path="/dev/input/event1", name="kb1")
+        dev2 = MagicMock(path="/dev/input/event2", name="kb2")
+        dev2.grab.side_effect = OSError("busy")
+
+        with self.assertRaises(OSError):
+            grab_devices([dev1, dev2])
+
+        dev1.grab.assert_called_once()
+        dev1.ungrab.assert_called_once()
+
+    def test_release_all_keys_handles_oserror(self) -> None:
+        uinput = MagicMock()
+        uinput.write.side_effect = OSError("device closed")
+        pressed = {ecodes.KEY_A, ecodes.KEY_B}
+
+        release_all_keys(uinput, pressed)
+        self.assertEqual(len(pressed), 0)
+
+
+class TestAutoclickerAsync(unittest.IsolatedAsyncioTestCase):
+    """Verify autoclicker rapid-click loop, cancellation release, and rule switching."""
+
+    async def test_toggle_click_and_clean_release(self) -> None:
+        profile = resolve_profile(
+            ProfileConfig(
+                name="click",
+                autoclicker=AutoclickerRule(
+                    enabled=True,
+                    toggle_keys=("mbutton",),
+                    trigger_key="lbutton",
+                    cps=50.0,
+                    notify=False,
+                    consume_toggle=True,
+                ),
+            ),
+            is_global=True,
+        )
+        uinput = MagicMock()
+        pressed: set[int] = set()
+        clicker = Autoclicker(uinput=uinput, rule=profile.autoclicker, pressed_keys=pressed)
+
+        # Toggle ON (consumed because consume_toggle=True)
+        self.assertTrue(clicker.handle_event(_ev(ecodes.BTN_MIDDLE, 1)))
+        self.assertTrue(clicker.handle_event(_ev(ecodes.BTN_MIDDLE, 0)))
+        self.assertTrue(clicker.enabled)
+
+        # Hold left button -> consumed while rapid-clicking
+        self.assertTrue(clicker.handle_event(_ev(ecodes.BTN_LEFT, 1)))
+        await asyncio.sleep(0.05)
+
+        # Release left button -> cleanly cancels and leaves BTN_LEFT not pressed
+        self.assertTrue(clicker.handle_event(_ev(ecodes.BTN_LEFT, 0)))
+        await asyncio.sleep(0.01)
+        self.assertNotIn(ecodes.BTN_LEFT, pressed)
+        self.assertTrue(any(call.args == (ecodes.EV_KEY, ecodes.BTN_LEFT, 1) for call in uinput.write.call_args_list))
+        self.assertTrue(any(call.args == (ecodes.EV_KEY, ecodes.BTN_LEFT, 0) for call in uinput.write.call_args_list))
+
+        await clicker.stop()
+
+    async def test_rule_change_does_not_swallow_other_keys(self) -> None:
+        profile = resolve_profile(
+            ProfileConfig(name="click", autoclicker=AutoclickerRule(enabled=True, cps=20.0, notify=False)),
+            is_global=True,
+        )
+        uinput = MagicMock()
+        clicker = Autoclicker(uinput=uinput, rule=profile.autoclicker)
+        clicker.handle_event(_ev(ecodes.BTN_MIDDLE, 1))
+        self.assertTrue(clicker.handle_event(_ev(ecodes.BTN_LEFT, 1)))
+
+        # Switch to a profile with no autoclicker while BTN_LEFT is still held
+        clicker.set_rule(None)
+        # Releasing an unrelated key (KEY_A) must NOT be swallowed
+        self.assertFalse(clicker.handle_event(_ev(ecodes.KEY_A, 0)))
+        # Releasing the originally suppressed BTN_LEFT MUST be swallowed
+        self.assertTrue(clicker.handle_event(_ev(ecodes.BTN_LEFT, 0)))
+
+        await clicker.stop()
 
 
 if __name__ == "__main__":
