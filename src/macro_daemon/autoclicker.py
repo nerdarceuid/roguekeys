@@ -28,6 +28,10 @@ class LoggingNotifier:
     def __init__(self, use_notify_send: bool = True) -> None:
         self._use_notify_send = use_notify_send
 
+    def set_use_notify_send(self, enabled: bool) -> None:
+        """Enable or disable notify-send dispatch dynamically."""
+        self._use_notify_send = enabled
+
     async def notify(self, title: str, message: str) -> None:
         """Log the status update and dispatch notify-send if enabled."""
         LOGGER.info("[%s] %s", title, message)
