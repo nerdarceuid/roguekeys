@@ -36,8 +36,12 @@ SUSPEND_KEY: int | str = "f3"
 # Set to False (or pass --no-grab) only when debugging.
 GRAB_DEVICES: bool = True
 
-# Emit desktop notifications via `notify-send` when toggling modes.
+# Emit desktop notifications via `notify-send` when toggling modes or reloading.
 NOTIFY_SEND: bool = True
+
+# Automatically reload config.py when saved on disk (disable with --no-watch).
+AUTO_RELOAD: bool = True
+RELOAD_INTERVAL_SEC: float = 1.0
 
 # Default profile active whenever no per-window profile matches.
 GLOBAL_PROFILE = ProfileConfig(
