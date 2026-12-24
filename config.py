@@ -4,7 +4,8 @@ Define a GLOBAL_PROFILE (active everywhere unless overridden) and any number
 of WINDOW_PROFILES (matched against active window title/class via kdotool).
 
 Keys can be written as friendly strings (e.g. "capslock", "esc", "f3",
-"xbutton2", "mbutton", "lbutton") OR `evdev.ecodes` integers (e.g. ecodes.KEY_A).
+"xbutton2", "mbutton", "lbutton"), modifier chords (e.g. "ctrl+alt+k",
+"ctrl+h", "super+space"), OR `evdev.ecodes` integers (e.g. ecodes.KEY_A).
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ VIRTUAL_DEVICE_NAME: str = "wayland-macro-daemon-uinput"
 WINDOW_POLL_INTERVAL_SEC: float = 0.25
 
 # Global hotkey that suspends/resumes all remaps, macros, and rapid-fire rules.
+# Supports single keys ("f3") or modifier chords ("ctrl+alt+f3").
 SUSPEND_KEY: int | str = "f3"
 
 # Grab physical keyboards/mice and forward unmapped events via UInput so remapped
