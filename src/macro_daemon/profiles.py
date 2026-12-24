@@ -30,6 +30,91 @@ class WindowMatcher:
         )
 
 
+VALID_OVERLAY_ANCHORS = frozenset(
+    {
+        "right-center",
+        "left-center",
+        "top-left",
+        "top-right",
+        "bottom-left",
+        "bottom-right",
+    }
+)
+
+
+@dataclass(frozen=True)
+class OverlayConfig:
+    """Configuration for the optional floating PyQt6 status overlay."""
+
+    enabled: bool = True
+    width: int = 100
+    height: int = 100
+    anchor: str | tuple[int, int] = "right-center"
+    margin: int = 10
+    on_image: str | None = None
+    off_image: str | None = None
+    on_color: str = "#22c55e"
+    off_color: str = "#ef4444"
+    show_when_off: bool = True
+
+
+def validate_overlay_config(overlay: OverlayConfig) -> OverlayConfig:
+    """Validate an OverlayConfig instance."""
+    if isinstance(overlay.width, bool) or not isinstance(overlay.width, int) or overlay.width <= 0:
+        raise ValueError(f"Overlay width must be > 0 (got {overlay.width!r}).")
+    if isinstance(overlay.height, bool) or not isinstance(overlay.height, int) or overlay.height <= 0:
+        raise ValueError(f"Overlay height must be > 0 (got {overlay.height!r}).")
+    if isinstance(overlay.margin, bool) or not isinstance(overlay.margin, int) or overlay.margin < 0:
+        raise ValueError(f"Overlay margin must be >= 0 (got {overlay.margin!r}).")
+
+    if isinstance(overlay.anchor, str):
+        if overlay.anchor not in VALID_OVERLAY_ANCHORS:
+            raise ValueError(
+                f"Overlay anchor {overlay.anchor!r} must be one of {sorted(VALID_OVERLAY_ANCHORS)} "
+                "or an (x, y) tuple."
+            )
+    elif (
+        isinstance(overlay.anchor, tuple)
+        and len(overlay.anchor) == 2
+        and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in overlay.anchor)
+    ):
+        pass
+    else:
+        raise ValueError(f"Invalid overlay anchor: {overlay.anchor!r}")
+
+    for color_field, color_val in (("on_color", overlay.on_color), ("off_color", overlay.off_color)):
+        if not isinstance(color_val, str) or not color_val.strip():
+            raise ValueError(f"Overlay {color_field} must be a non-empty color string.")
+
+    return overlay
+
+
+def compute_overlay_position(
+    screen_width: int,
+    screen_height: int,
+    overlay: OverlayConfig,
+) -> tuple[int, int]:
+    """Compute top-left (x, y) coordinates for the overlay on a screen."""
+    w, h, m = overlay.width, overlay.height, overlay.margin
+    anchor = overlay.anchor
+
+    if isinstance(anchor, tuple):
+        return max(0, anchor[0]), max(0, anchor[1])
+    if anchor == "right-center":
+        return max(0, screen_width - w - m), max(0, (screen_height - h) // 2)
+    if anchor == "left-center":
+        return max(0, m), max(0, (screen_height - h) // 2)
+    if anchor == "top-left":
+        return max(0, m), max(0, m)
+    if anchor == "top-right":
+        return max(0, screen_width - w - m), max(0, m)
+    if anchor == "bottom-left":
+        return max(0, m), max(0, screen_height - h - m)
+    if anchor == "bottom-right":
+        return max(0, screen_width - w - m), max(0, screen_height - h - m)
+    raise ValueError(f"Unsupported overlay anchor: {anchor!r}")
+
+
 @dataclass(frozen=True)
 class AutoclickerRule:
     """User-editable rapid-click / rapid-fire rule."""
@@ -39,6 +124,7 @@ class AutoclickerRule:
     trigger_key: KeySpec = "lbutton"
     cps: float = 14.0
     cps_jitter: float = 0.0
+    hold_delay_sec: float = 0.0
     notify: bool = True
     consume_toggle: bool = False
 
@@ -91,6 +177,7 @@ class ResolvedAutoclickerRule:
     trigger_key: int
     cps: float
     cps_jitter: float
+    hold_delay_sec: float
     notify: bool
     consume_toggle: bool
 
@@ -155,6 +242,10 @@ def _resolve_autoclicker(rule: AutoclickerRule | None, profile_name: str) -> Res
         raise ValueError(
             f"Profile {profile_name!r}: autoclicker cps ({rule.cps}) - cps_jitter ({rule.cps_jitter}) must be > 0."
         )
+    if isinstance(rule.hold_delay_sec, bool) or rule.hold_delay_sec < 0:
+        raise ValueError(
+            f"Profile {profile_name!r}: autoclicker hold_delay_sec must be >= 0 (got {rule.hold_delay_sec!r})."
+        )
 
     toggle_keys = frozenset(resolve_key(k) for k in rule.toggle_keys)
     if rule.enabled and not toggle_keys:
@@ -166,6 +257,7 @@ def _resolve_autoclicker(rule: AutoclickerRule | None, profile_name: str) -> Res
         trigger_key=trigger_key,
         cps=float(rule.cps),
         cps_jitter=float(rule.cps_jitter),
+        hold_delay_sec=float(rule.hold_delay_sec),
         notify=rule.notify,
         consume_toggle=rule.consume_toggle,
     )
