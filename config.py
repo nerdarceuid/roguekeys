@@ -17,6 +17,7 @@ _SRC_DIR = Path(__file__).resolve().parent / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+from macro_daemon.macros import click, hold, rand_sleep, repeat, sleep, tap  # noqa: E402,F401
 from macro_daemon.profiles import (  # noqa: E402
     AutoclickerRule,
     ProfileConfig,
@@ -41,10 +42,18 @@ NOTIFY_SEND: bool = True
 # Default profile active whenever no per-window profile matches.
 GLOBAL_PROFILE = ProfileConfig(
     name="global",
-    # Example global remaps (empty by default so your keyboard behaves normally
-    # until you add your own bindings):
+    # Example global remaps and inline macros (empty by default so your keyboard
+    # behaves normally until you add your own bindings):
     # key_remaps={
     #     "capslock": "esc",
+    # },
+    # macro_bindings={
+    #     "f9": [
+    #         tap("r"),
+    #         sleep(0.5),
+    #         click("lbutton"),
+    #         rand_sleep(0.3, 0.6),
+    #     ],
     # },
     key_remaps={},
     suppressed_keys=(),
@@ -83,6 +92,7 @@ WINDOW_PROFILES: tuple[ProfileConfig, ...] = (
             toggle_keys=("xbutton2", "mbutton"),
             trigger_key="lbutton",
             cps=14.0,
+            cps_jitter=0.0,
             notify=True,
             consume_toggle=False,
         ),
