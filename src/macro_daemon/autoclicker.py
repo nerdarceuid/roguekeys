@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+from collections.abc import Callable
 from typing import Protocol
 
 from evdev import InputEvent, UInput, ecodes
@@ -73,10 +74,12 @@ class Autoclicker:
         rule: ResolvedAutoclickerRule | None = None,
         notifier: StatusNotifier | None = None,
         pressed_keys: set[int] | None = None,
+        on_toggle: Callable[[bool], None] | None = None,
     ) -> None:
         self._uinput = uinput
         self._notifier = notifier or LoggingNotifier(use_notify_send=True)
         self._pressed_keys = pressed_keys if pressed_keys is not None else set()
+        self._on_toggle = on_toggle
 
         self._rule: ResolvedAutoclickerRule | None = None
         self._suspended = False
@@ -121,6 +124,10 @@ class Autoclicker:
                 raise ValueError(
                     f"Autoclicker cps_jitter must be >= 0 and < cps (got {rule.cps_jitter!r})."
                 )
+            if rule.hold_delay_sec < 0:
+                raise ValueError(
+                    f"Autoclicker hold_delay_sec must be >= 0 (got {rule.hold_delay_sec!r})."
+                )
 
         if rule == self._rule:
             return
@@ -129,6 +136,8 @@ class Autoclicker:
         if rule is None or not rule.enabled:
             self._enabled = False
             self._cancel_click_task()
+            if self._on_toggle is not None:
+                self._on_toggle(False)
         elif self._trigger_held and self._enabled and not self._suspended:
             self._start_clicking()
 
@@ -178,6 +187,8 @@ class Autoclicker:
             self._enabled = not self._enabled
             state_label = "ON" if self._enabled else "OFF"
             self._emit_notification("Autoclicker", f"Autoclicker {state_label}")
+            if self._on_toggle is not None:
+                self._on_toggle(self._enabled)
             if not self._enabled:
                 self._cancel_click_task()
             elif self._trigger_held:
@@ -213,7 +224,12 @@ class Autoclicker:
             return
         if self._click_task is None or self._click_task.done():
             self._click_task = asyncio.create_task(
-                self._click_loop(self._rule.trigger_key, self._rule.cps, self._rule.cps_jitter),
+                self._click_loop(
+                    self._rule.trigger_key,
+                    self._rule.cps,
+                    self._rule.cps_jitter,
+                    self._rule.hold_delay_sec,
+                ),
                 name="autoclicker-loop",
             )
 
@@ -232,10 +248,26 @@ class Autoclicker:
                 pass
         self._click_task = None
 
-    async def _click_loop(self, trigger_key: int, cps: float, cps_jitter: float = 0.0) -> None:
-        """Emit balanced rapid clicks, releasing trigger_key cleanly on cancellation."""
+    async def _click_loop(
+        self,
+        trigger_key: int,
+        cps: float,
+        cps_jitter: float = 0.0,
+        hold_delay_sec: float = 0.0,
+    ) -> None:
+        """Emit balanced rapid clicks, optionally waiting hold_delay_sec like AHK KeyWait."""
         button_down = False
         try:
+            if hold_delay_sec > 0:
+                if safe_write_key(self._uinput, trigger_key, 1):
+                    button_down = True
+                    self._pressed_keys.add(trigger_key)
+                await asyncio.sleep(hold_delay_sec)
+                if button_down:
+                    safe_write_key(self._uinput, trigger_key, 0)
+                    button_down = False
+                    self._pressed_keys.discard(trigger_key)
+
             while self._enabled and self._trigger_held and not self._suspended:
                 effective_cps = (
                     random.uniform(cps - cps_jitter, cps + cps_jitter)
