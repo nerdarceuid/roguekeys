@@ -75,10 +75,15 @@ class Remapper:
         """Return currently held physical modifier key codes."""
         return frozenset(self._physical_pressed & ALL_MODIFIER_CODES)
 
+    def set_suspend_chord(self, suspend_chord: KeyChord) -> None:
+        """Update the global suspend hotkey (e.g. after config hot-reload)."""
+        self._suspend_chord = suspend_chord
+
     def set_profile(self, profile: ResolvedProfile) -> None:
-        """Switch the active profile cleanly and reset per-profile pause state."""
-        if profile.name != self._profile.name:
-            self._profile = profile
+        """Switch or refresh the active profile cleanly."""
+        changed_name = profile.name != self._profile.name
+        self._profile = profile
+        if changed_name or not (profile.pause_open_keys or profile.pause_close_keys):
             self._in_pause = False
 
     def _sync_uinput(self) -> None:
