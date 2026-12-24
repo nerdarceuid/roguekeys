@@ -80,6 +80,29 @@ class WindowWatcher:
         """Return True when a per-window profile (not global fallback) is active."""
         return not self._active_profile.is_global
 
+    def update_profiles(
+        self,
+        global_profile: ResolvedProfile,
+        window_profiles: Iterable[ResolvedProfile] = (),
+        poll_interval_sec: float | None = None,
+    ) -> ResolvedProfile:
+        """Replace profile definitions (e.g. after hot-reload) and re-evaluate active window."""
+        self._global_profile = global_profile
+        self._window_profiles = tuple(window_profiles)
+        if poll_interval_sec is not None and poll_interval_sec > 0:
+            self._poll_interval_sec = poll_interval_sec
+
+        next_profile = select_active_profile(
+            title=self._active_title,
+            window_class=self._active_class,
+            global_profile=self._global_profile,
+            window_profiles=self._window_profiles,
+        )
+        self._active_profile = next_profile
+        if self._on_profile_change is not None:
+            self._on_profile_change(next_profile)
+        return next_profile
+
     def update_window_state(self, title: str, window_class: str = "") -> ResolvedProfile:
         """Update cached title/class and switch active profile if matched differently."""
         self._active_title = title
