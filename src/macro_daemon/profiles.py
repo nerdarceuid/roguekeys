@@ -6,7 +6,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-from macro_daemon.keys import resolve_key
+from macro_daemon.keys import KeyChord, resolve_chord, resolve_key
 
 KeySpec = int | str
 
@@ -45,7 +45,7 @@ class AutoclickerRule:
 
 @dataclass(frozen=True)
 class ProfileConfig:
-    """User-editable profile defining key remaps, macros, pause keys, and rapid-fire."""
+    """User-editable profile defining key/chord remaps, suppression, macros, and pause keys."""
 
     name: str
     matcher: WindowMatcher = field(default_factory=WindowMatcher)
@@ -96,14 +96,14 @@ class ResolvedAutoclickerRule:
 
 @dataclass(frozen=True)
 class ResolvedProfile:
-    """Validated profile with all key specs resolved to EV_KEY integers."""
+    """Validated profile with all keys and chords resolved to KeyChord / EV_KEY codes."""
 
     name: str
     is_global: bool
     matcher: CompiledMatcher | None
-    key_remaps: dict[int, int]
-    suppressed_keys: frozenset[int]
-    macro_bindings: dict[int, str]
+    key_remaps: dict[KeyChord, KeyChord]
+    suppressed_keys: frozenset[KeyChord]
+    macro_bindings: dict[KeyChord, str]
     pause_open_keys: frozenset[int]
     pause_close_keys: frozenset[int]
     autoclicker: ResolvedAutoclickerRule | None
@@ -111,10 +111,13 @@ class ResolvedProfile:
     def all_referenced_key_codes(self) -> set[int]:
         """Return all EV_KEY codes referenced by this profile's bindings."""
         codes: set[int] = set()
-        codes.update(self.key_remaps.keys())
-        codes.update(self.key_remaps.values())
-        codes.update(self.suppressed_keys)
-        codes.update(self.macro_bindings.keys())
+        for src, dst in self.key_remaps.items():
+            codes.update(src.referenced_key_codes())
+            codes.update(dst.referenced_key_codes())
+        for chord in self.suppressed_keys:
+            codes.update(chord.referenced_key_codes())
+        for chord in self.macro_bindings:
+            codes.update(chord.referenced_key_codes())
         codes.update(self.pause_open_keys)
         codes.update(self.pause_close_keys)
         if self.autoclicker is not None:
@@ -182,18 +185,24 @@ def resolve_profile(profile: ProfileConfig, *, is_global: bool = False) -> Resol
         ):
             raise ValueError(f"Window profile {profile.name!r} has only empty matcher rules.")
 
-    key_remaps = {
-        resolve_key(src): resolve_key(dst)
-        for src, dst in profile.key_remaps.items()
-    }
-    suppressed_keys = frozenset(resolve_key(k) for k in profile.suppressed_keys)
-    macro_bindings = {
-        resolve_key(src): macro_id
-        for src, macro_id in profile.macro_bindings.items()
-    }
-    for macro_id in macro_bindings.values():
+    key_remaps: dict[KeyChord, KeyChord] = {}
+    for src_spec, dst_spec in profile.key_remaps.items():
+        src_chord = resolve_chord(src_spec)
+        dst_chord = resolve_chord(dst_spec)
+        if src_chord in key_remaps:
+            raise ValueError(f"Profile {profile.name!r}: duplicate remap binding {src_spec!r}.")
+        key_remaps[src_chord] = dst_chord
+
+    suppressed_keys = frozenset(resolve_chord(k) for k in profile.suppressed_keys)
+
+    macro_bindings: dict[KeyChord, str] = {}
+    for src_spec, macro_id in profile.macro_bindings.items():
         if not isinstance(macro_id, str) or not macro_id.strip():
             raise ValueError(f"Profile {profile.name!r}: macro name must be a non-empty string.")
+        src_chord = resolve_chord(src_spec)
+        if src_chord in macro_bindings:
+            raise ValueError(f"Profile {profile.name!r}: duplicate macro binding {src_spec!r}.")
+        macro_bindings[src_chord] = macro_id
 
     pause_open_keys = frozenset(resolve_key(k) for k in profile.pause_open_keys)
     pause_close_keys = frozenset(resolve_key(k) for k in profile.pause_close_keys)
