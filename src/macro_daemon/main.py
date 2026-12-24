@@ -84,12 +84,12 @@ async def run_daemon(*, grab: bool = True) -> int:
 
     # Warn early if any profile references an unregistered macro name.
     for profile in (global_profile, *window_profiles):
-        for macro_name in profile.macro_bindings.values():
-            if macro_name not in DEFAULT_MACROS:
+        for macro_binding in profile.macro_bindings.values():
+            if isinstance(macro_binding, str) and macro_binding not in DEFAULT_MACROS:
                 LOGGER.warning(
                     "Profile %r references unregistered macro %r (add it to macros.py).",
                     profile.name,
-                    macro_name,
+                    macro_binding,
                 )
 
     devices = discover_target_devices(config.VIRTUAL_DEVICE_NAME)
