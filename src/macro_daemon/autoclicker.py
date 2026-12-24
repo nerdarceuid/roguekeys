@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 from typing import Protocol
 
 from evdev import InputEvent, UInput, ecodes
@@ -109,8 +110,13 @@ class Autoclicker:
 
     def set_rule(self, rule: ResolvedAutoclickerRule | None) -> None:
         """Update the active autoclicker rule (e.g., after a profile switch)."""
-        if rule is not None and rule.cps <= 0:
-            raise ValueError(f"Autoclicker cps must be > 0 (got {rule.cps!r}).")
+        if rule is not None:
+            if rule.cps <= 0:
+                raise ValueError(f"Autoclicker cps must be > 0 (got {rule.cps!r}).")
+            if rule.cps_jitter < 0 or rule.cps - rule.cps_jitter <= 0:
+                raise ValueError(
+                    f"Autoclicker cps_jitter must be >= 0 and < cps (got {rule.cps_jitter!r})."
+                )
 
         if rule == self._rule:
             return
@@ -203,7 +209,7 @@ class Autoclicker:
             return
         if self._click_task is None or self._click_task.done():
             self._click_task = asyncio.create_task(
-                self._click_loop(self._rule.trigger_key, self._rule.cps),
+                self._click_loop(self._rule.trigger_key, self._rule.cps, self._rule.cps_jitter),
                 name="autoclicker-loop",
             )
 
@@ -222,12 +228,17 @@ class Autoclicker:
                 pass
         self._click_task = None
 
-    async def _click_loop(self, trigger_key: int, cps: float) -> None:
+    async def _click_loop(self, trigger_key: int, cps: float, cps_jitter: float = 0.0) -> None:
         """Emit balanced rapid clicks, releasing trigger_key cleanly on cancellation."""
-        half_period = 1.0 / (cps * 2.0)
         button_down = False
         try:
             while self._enabled and self._trigger_held and not self._suspended:
+                effective_cps = (
+                    random.uniform(cps - cps_jitter, cps + cps_jitter)
+                    if cps_jitter > 0
+                    else cps
+                )
+                half_period = 1.0 / (effective_cps * 2.0)
                 if safe_write_key(self._uinput, trigger_key, 1):
                     button_down = True
                     self._pressed_keys.add(trigger_key)

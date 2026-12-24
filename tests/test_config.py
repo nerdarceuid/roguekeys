@@ -30,7 +30,18 @@ from macro_daemon.keys import (  # noqa: E402
     resolve_chord,
     resolve_key,
 )
-from macro_daemon.macros import DEFAULT_MACROS, MacroRunner  # noqa: E402
+from macro_daemon.macros import (  # noqa: E402
+    DEFAULT_MACROS,
+    MacroRunner,
+    ResolvedMacroSequence,
+    click,
+    hold,
+    rand_sleep,
+    repeat,
+    resolve_macro_sequence,
+    sleep,
+    tap,
+)
 from macro_daemon.profiles import (  # noqa: E402
     AutoclickerRule,
     ProfileConfig,
@@ -103,8 +114,11 @@ class TestConfigAndProfiles(unittest.TestCase):
         self.assertTrue(global_profile.is_global)
         self.assertGreaterEqual(len(window_profiles), 1)
         for profile in (global_profile, *window_profiles):
-            for macro_name in profile.macro_bindings.values():
-                self.assertIn(macro_name, DEFAULT_MACROS)
+            for macro_binding in profile.macro_bindings.values():
+                if isinstance(macro_binding, str):
+                    self.assertIn(macro_binding, DEFAULT_MACROS)
+                else:
+                    self.assertIsInstance(macro_binding, ResolvedMacroSequence)
 
     def test_window_profile_requires_matcher(self) -> None:
         with self.assertRaises(ValueError):
@@ -420,7 +434,7 @@ class TestRemapperChords(unittest.TestCase):
         remapper.handle_event(_ev(ecodes.KEY_LEFTCTRL, 1))
         remapper.handle_event(_ev(ecodes.KEY_LEFTALT, 1))
         self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_R, 1)))
-        runner.trigger.assert_called_once_with("macro_r")
+        runner.trigger.assert_called_once_with("macro_r", binding_key="macros:19:['alt', 'ctrl']")
         self.assertNotIn(ecodes.KEY_LEFTCTRL, pressed)
         self.assertNotIn(ecodes.KEY_LEFTALT, pressed)
         remapper.handle_event(_ev(ecodes.KEY_R, 0))
@@ -526,6 +540,122 @@ class TestAutoclickerAsync(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(clicker.handle_event(_ev(ecodes.BTN_LEFT, 0)))
 
         await clicker.stop()
+
+    async def test_autoclicker_jitter_validation_and_click(self) -> None:
+        with self.assertRaises(ValueError):
+            resolve_profile(
+                ProfileConfig(
+                    name="bad-jitter",
+                    autoclicker=AutoclickerRule(enabled=True, cps=10.0, cps_jitter=10.0),
+                ),
+                is_global=True,
+            )
+
+        profile = resolve_profile(
+            ProfileConfig(
+                name="jitter-click",
+                autoclicker=AutoclickerRule(
+                    enabled=True,
+                    toggle_keys=("mbutton",),
+                    trigger_key="lbutton",
+                    cps=50.0,
+                    cps_jitter=10.0,
+                    notify=False,
+                ),
+            ),
+            is_global=True,
+        )
+        uinput = MagicMock()
+        pressed: set[int] = set()
+        clicker = Autoclicker(uinput=uinput, rule=profile.autoclicker, pressed_keys=pressed)
+        clicker.handle_event(_ev(ecodes.BTN_MIDDLE, 1))
+        clicker.handle_event(_ev(ecodes.BTN_LEFT, 1))
+        await asyncio.sleep(0.05)
+        clicker.handle_event(_ev(ecodes.BTN_LEFT, 0))
+        await clicker.stop()
+        self.assertNotIn(ecodes.BTN_LEFT, pressed)
+        self.assertTrue(any(c.args == (ecodes.EV_KEY, ecodes.BTN_LEFT, 1) for c in uinput.write.call_args_list))
+
+
+class TestMacroDSLAndRunner(unittest.IsolatedAsyncioTestCase):
+    """Verify Phase 4 declarative macro DSL validation, execution, and cleanup."""
+
+    def test_macro_dsl_validation(self) -> None:
+        seq = resolve_macro_sequence(
+            [
+                tap("ctrl+c", hold_sec=0.01),
+                sleep(0.01),
+                click("lbutton", count=2, hold_sec=0.01, gap_sec=0.01),
+                rand_sleep(0.01, 0.02),
+                hold("w", 0.02),
+                repeat(2, tap("space", hold_sec=0.01)),
+            ]
+        )
+        codes = seq.referenced_key_codes()
+        self.assertIn(ecodes.KEY_LEFTCTRL, codes)
+        self.assertIn(ecodes.KEY_C, codes)
+        self.assertIn(ecodes.BTN_LEFT, codes)
+        self.assertIn(ecodes.KEY_W, codes)
+        self.assertIn(ecodes.KEY_SPACE, codes)
+
+        for bad_seq in (
+            [],
+            [tap("nonexistent_key")],
+            [sleep(-0.1)],
+            [rand_sleep(0.5, 0.2)],
+            [click("lbutton", count=0)],
+            [repeat(0, tap("a"))],
+            [repeat(2)],
+        ):
+            with self.assertRaises(ValueError):
+                resolve_macro_sequence(bad_seq)
+
+    async def test_inline_macro_execution_and_overlap_guard(self) -> None:
+        profile = resolve_profile(
+            ProfileConfig(
+                name="macros",
+                macro_bindings={
+                    "r": [
+                        tap("a", hold_sec=0.005),
+                        sleep(0.01),
+                        click("lbutton", count=2, hold_sec=0.005, gap_sec=0.005),
+                        rand_sleep(0.001, 0.005),
+                        repeat(2, tap("b", hold_sec=0.005)),
+                    ]
+                },
+            ),
+            is_global=True,
+        )
+        uinput = MagicMock()
+        pressed: set[int] = set()
+        runner = MacroRunner(uinput=uinput, pressed_keys=pressed)
+        seq = next(iter(profile.macro_bindings.values()))
+
+        self.assertTrue(runner.trigger(seq, binding_key="macros:r"))
+        # Immediate duplicate trigger is skipped while first is still running
+        self.assertFalse(runner.trigger(seq, binding_key="macros:r"))
+
+        await asyncio.sleep(0.08)
+        calls = [c.args for c in uinput.write.call_args_list]
+        self.assertEqual(calls.count((ecodes.EV_KEY, ecodes.KEY_A, 1)), 1)
+        self.assertEqual(calls.count((ecodes.EV_KEY, ecodes.BTN_LEFT, 1)), 2)
+        self.assertEqual(calls.count((ecodes.EV_KEY, ecodes.KEY_B, 1)), 2)
+        self.assertEqual(len(pressed), 0)
+        await runner.stop()
+
+    async def test_macro_cancellation_releases_held_keys(self) -> None:
+        seq = resolve_macro_sequence([hold("w", 1.0)])
+        uinput = MagicMock()
+        pressed: set[int] = set()
+        runner = MacroRunner(uinput=uinput, pressed_keys=pressed)
+
+        self.assertTrue(runner.trigger(seq, binding_key="hold-w"))
+        await asyncio.sleep(0.01)
+        self.assertIn(ecodes.KEY_W, pressed)
+
+        await runner.stop()
+        self.assertNotIn(ecodes.KEY_W, pressed)
+        self.assertIn((ecodes.EV_KEY, ecodes.KEY_W, 0), [c.args for c in uinput.write.call_args_list])
 
 
 if __name__ == "__main__":

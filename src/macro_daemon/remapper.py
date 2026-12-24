@@ -266,7 +266,10 @@ class Remapper:
                     if src_chord.modifiers:
                         if self._release_virtual_modifiers():
                             self._sync_uinput()
-                    self._macro_runner.trigger(profile.macro_bindings[src_chord])
+                    self._macro_runner.trigger(
+                        profile.macro_bindings[src_chord],
+                        binding_key=f"{profile.name}:{src_chord.key}:{sorted(src_chord.modifiers)}",
+                    )
                     if self._grab_enabled:
                         self._suppressed_held.add(code)
                     return True

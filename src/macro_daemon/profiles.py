@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
-from macro_daemon.keys import KeyChord, resolve_chord, resolve_key
-
-KeySpec = int | str
+from macro_daemon.keys import KeyChord, KeySpec, resolve_chord, resolve_key
+from macro_daemon.macros import MacroAction, ResolvedMacroSequence, resolve_macro_sequence
 
 
 @dataclass(frozen=True)
@@ -39,6 +38,7 @@ class AutoclickerRule:
     toggle_keys: tuple[KeySpec, ...] = ("xbutton2", "mbutton")
     trigger_key: KeySpec = "lbutton"
     cps: float = 14.0
+    cps_jitter: float = 0.0
     notify: bool = True
     consume_toggle: bool = False
 
@@ -51,7 +51,7 @@ class ProfileConfig:
     matcher: WindowMatcher = field(default_factory=WindowMatcher)
     key_remaps: dict[KeySpec, KeySpec] = field(default_factory=dict)
     suppressed_keys: tuple[KeySpec, ...] = ()
-    macro_bindings: dict[KeySpec, str] = field(default_factory=dict)
+    macro_bindings: dict[KeySpec, str | Sequence[MacroAction]] = field(default_factory=dict)
     pause_open_keys: tuple[KeySpec, ...] = ()
     pause_close_keys: tuple[KeySpec, ...] = ()
     autoclicker: AutoclickerRule | None = None
@@ -90,6 +90,7 @@ class ResolvedAutoclickerRule:
     toggle_keys: frozenset[int]
     trigger_key: int
     cps: float
+    cps_jitter: float
     notify: bool
     consume_toggle: bool
 
@@ -103,7 +104,7 @@ class ResolvedProfile:
     matcher: CompiledMatcher | None
     key_remaps: dict[KeyChord, KeyChord]
     suppressed_keys: frozenset[KeyChord]
-    macro_bindings: dict[KeyChord, str]
+    macro_bindings: dict[KeyChord, str | ResolvedMacroSequence]
     pause_open_keys: frozenset[int]
     pause_close_keys: frozenset[int]
     autoclicker: ResolvedAutoclickerRule | None
@@ -116,8 +117,10 @@ class ResolvedProfile:
             codes.update(dst.referenced_key_codes())
         for chord in self.suppressed_keys:
             codes.update(chord.referenced_key_codes())
-        for chord in self.macro_bindings:
+        for chord, binding in self.macro_bindings.items():
             codes.update(chord.referenced_key_codes())
+            if isinstance(binding, ResolvedMacroSequence):
+                codes.update(binding.referenced_key_codes())
         codes.update(self.pause_open_keys)
         codes.update(self.pause_close_keys)
         if self.autoclicker is not None:
@@ -144,6 +147,14 @@ def _resolve_autoclicker(rule: AutoclickerRule | None, profile_name: str) -> Res
         return None
     if isinstance(rule.cps, bool) or rule.cps <= 0:
         raise ValueError(f"Profile {profile_name!r}: autoclicker cps must be > 0 (got {rule.cps!r}).")
+    if isinstance(rule.cps_jitter, bool) or rule.cps_jitter < 0:
+        raise ValueError(
+            f"Profile {profile_name!r}: autoclicker cps_jitter must be >= 0 (got {rule.cps_jitter!r})."
+        )
+    if rule.cps - rule.cps_jitter <= 0:
+        raise ValueError(
+            f"Profile {profile_name!r}: autoclicker cps ({rule.cps}) - cps_jitter ({rule.cps_jitter}) must be > 0."
+        )
 
     toggle_keys = frozenset(resolve_key(k) for k in rule.toggle_keys)
     if rule.enabled and not toggle_keys:
@@ -154,6 +165,7 @@ def _resolve_autoclicker(rule: AutoclickerRule | None, profile_name: str) -> Res
         toggle_keys=toggle_keys,
         trigger_key=trigger_key,
         cps=float(rule.cps),
+        cps_jitter=float(rule.cps_jitter),
         notify=rule.notify,
         consume_toggle=rule.consume_toggle,
     )
@@ -195,14 +207,25 @@ def resolve_profile(profile: ProfileConfig, *, is_global: bool = False) -> Resol
 
     suppressed_keys = frozenset(resolve_chord(k) for k in profile.suppressed_keys)
 
-    macro_bindings: dict[KeyChord, str] = {}
-    for src_spec, macro_id in profile.macro_bindings.items():
-        if not isinstance(macro_id, str) or not macro_id.strip():
-            raise ValueError(f"Profile {profile.name!r}: macro name must be a non-empty string.")
+    macro_bindings: dict[KeyChord, str | ResolvedMacroSequence] = {}
+    for src_spec, macro_spec in profile.macro_bindings.items():
         src_chord = resolve_chord(src_spec)
         if src_chord in macro_bindings:
             raise ValueError(f"Profile {profile.name!r}: duplicate macro binding {src_spec!r}.")
-        macro_bindings[src_chord] = macro_id
+        if isinstance(macro_spec, str):
+            if not macro_spec.strip():
+                raise ValueError(f"Profile {profile.name!r}: macro name must be a non-empty string.")
+            macro_bindings[src_chord] = macro_spec
+        elif isinstance(macro_spec, Sequence):
+            macro_bindings[src_chord] = resolve_macro_sequence(
+                macro_spec,
+                context=f"Profile {profile.name!r} macro {src_spec!r}",
+            )
+        else:
+            raise ValueError(
+                f"Profile {profile.name!r}: macro binding for {src_spec!r} must be a macro name "
+                "or a sequence of macro actions."
+            )
 
     pause_open_keys = frozenset(resolve_key(k) for k in profile.pause_open_keys)
     pause_close_keys = frozenset(resolve_key(k) for k in profile.pause_close_keys)

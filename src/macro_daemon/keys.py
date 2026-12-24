@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 from evdev import ecodes
 
+KeySpec = int | str
+
 _EXCLUDED_KEY_NAMES = frozenset({"KEY_RESERVED", "KEY_MAX", "KEY_CNT"})
 
 VALID_EV_KEYS: frozenset[int] = frozenset(
