@@ -10,7 +10,7 @@ import sys
 import threading
 from pathlib import Path
 
-from macro_daemon.desktop import resolve_config_path
+from macro_daemon.desktop import discover_config_presets, resolve_config_path
 from macro_daemon.main import DEFAULT_CONFIG_PATH, DaemonController, DaemonHooks, run_daemon
 from macro_daemon.profiles import OverlayConfig, compute_overlay_position
 
@@ -248,10 +248,10 @@ def run_gui(
 
     suspend_action = menu.addAction("Suspend / Resume")
     reload_action = menu.addAction("Reload Config")
-    overlay_action = menu.addAction("Hide Overlay")
+    configs_menu = menu.addMenu("Switch Config")
+    overlay_action = menu.addAction("Show Overlay")
     overlay_action.setCheckable(True)
     overlay_action.setChecked(True)
-    overlay_action.setText("Show Overlay")
     open_cfg_action = menu.addAction("Open Config Folder")
     menu.addSeparator()
     quit_action = menu.addAction("Quit RogueKeys")
@@ -275,11 +275,39 @@ def run_gui(
         if isinstance(controller, DaemonController):
             _call_on_daemon_loop(controller.reload)
 
+    def _populate_configs_menu() -> None:
+        configs_menu.clear()
+        controller = state.get("controller")
+        active_path = (
+            controller.config_path
+            if isinstance(controller, DaemonController)
+            else resolved_cfg_path
+        )
+        presets = discover_config_presets(active_path, DEFAULT_CONFIG_PATH)
+        for preset in presets:
+            label = f"{preset.parent.name}/{preset.name}" if preset.parent.name == "configs" else preset.name
+            action = configs_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(preset == active_path.resolve())
+            action.triggered.connect(
+                lambda _checked=False, p=preset: (
+                    _call_on_daemon_loop(lambda path=p: controller.switch_config(path))
+                    if isinstance(controller, DaemonController)
+                    else None
+                )
+            )
+
     def _on_toggle_overlay(checked: bool) -> None:
         overlay.set_user_hidden(not checked)
 
     def _on_open_config_dir() -> None:
-        subprocess.Popen(["xdg-open", str(resolved_cfg_path.parent)])
+        controller = state.get("controller")
+        active_path = (
+            controller.config_path
+            if isinstance(controller, DaemonController)
+            else resolved_cfg_path
+        )
+        subprocess.Popen(["xdg-open", str(active_path.parent)])
 
     def _request_quit() -> None:
         stop_event = state.get("stop_event")
@@ -308,6 +336,7 @@ def run_gui(
 
     suspend_action.triggered.connect(_on_suspend_clicked)
     reload_action.triggered.connect(_on_reload_clicked)
+    configs_menu.aboutToShow.connect(_populate_configs_menu)
     overlay_action.toggled.connect(_on_toggle_overlay)
     open_cfg_action.triggered.connect(_on_open_config_dir)
     quit_action.triggered.connect(_request_quit)

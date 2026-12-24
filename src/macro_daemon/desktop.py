@@ -15,6 +15,43 @@ def get_xdg_config_path() -> Path:
     return base / "roguekeys" / "config.py"
 
 
+def get_xdg_configs_dir() -> Path:
+    """Return the XDG user presets directory (~/.config/roguekeys/configs/)."""
+    return get_xdg_config_path().parent / "configs"
+
+
+def discover_config_presets(
+    active_config_path: Path,
+    repo_default_path: Path,
+) -> list[Path]:
+    """Discover available config preset files across XDG and repository directories."""
+    candidates: list[Path] = [active_config_path]
+
+    xdg_main = get_xdg_config_path()
+    if xdg_main.is_file():
+        candidates.append(xdg_main)
+
+    xdg_dir = get_xdg_configs_dir()
+    if xdg_dir.is_dir():
+        candidates.extend(sorted(xdg_dir.glob("*.py")))
+
+    repo_dir = repo_default_path.parent / "configs"
+    if repo_dir.is_dir():
+        candidates.extend(sorted(repo_dir.glob("*.py")))
+
+    if repo_default_path.is_file():
+        candidates.append(repo_default_path)
+
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for path in candidates:
+        resolved = path.expanduser().resolve()
+        if resolved not in seen and resolved.is_file():
+            seen.add(resolved)
+            unique.append(resolved)
+    return unique
+
+
 def resolve_config_path(
     explicit_path: Path | None,
     repo_default_path: Path,
