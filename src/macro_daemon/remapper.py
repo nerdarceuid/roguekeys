@@ -79,6 +79,21 @@ class Remapper:
         """Update the global suspend hotkey (e.g. after config hot-reload)."""
         self._suspend_chord = suspend_chord
 
+    def set_suspended(self, suspended: bool) -> None:
+        """Set suspend state explicitly (e.g. from the GUI tray toggle)."""
+        if self._suspended == suspended:
+            return
+        self._suspended = suspended
+        self._in_pause = False
+        LOGGER.info("Daemon %s", "SUSPENDED" if self._suspended else "ACTIVE")
+        if self._on_suspend_change is not None:
+            self._on_suspend_change(self._suspended)
+
+    def toggle_suspended(self) -> bool:
+        """Toggle suspend state and return the new suspended value."""
+        self.set_suspended(not self._suspended)
+        return self._suspended
+
     def set_profile(self, profile: ResolvedProfile) -> None:
         """Switch or refresh the active profile cleanly."""
         changed_name = profile.name != self._profile.name
