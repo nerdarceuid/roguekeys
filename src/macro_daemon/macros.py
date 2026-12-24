@@ -31,6 +31,26 @@ async def tap_key(
         pressed_keys.discard(key_code)
 
 
+async def combo(
+    uinput: UInput,
+    pressed_keys: set[int],
+    *key_codes: int,
+    hold_sec: float = 0.03,
+) -> None:
+    """Press a chord of keys in order, hold briefly, and release in reverse order."""
+    pressed_here: list[int] = []
+    try:
+        for code in key_codes:
+            if safe_write_key(uinput, code, 1):
+                pressed_keys.add(code)
+                pressed_here.append(code)
+        await asyncio.sleep(hold_sec)
+    finally:
+        for code in reversed(pressed_here):
+            safe_write_key(uinput, code, 0)
+            pressed_keys.discard(code)
+
+
 async def macro_r(uinput: UInput, pressed_keys: set[int]) -> None:
     """Example async macro hook for `macro_r`."""
     LOGGER.debug("Executing macro_r")
