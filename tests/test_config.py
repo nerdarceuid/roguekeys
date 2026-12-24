@@ -23,7 +23,13 @@ from macro_daemon.devices import (  # noqa: E402
     grab_devices,
     release_all_keys,
 )
-from macro_daemon.keys import VALID_EV_KEYS, is_valid_ev_key, resolve_key  # noqa: E402
+from macro_daemon.keys import (  # noqa: E402
+    VALID_EV_KEYS,
+    KeyChord,
+    is_valid_ev_key,
+    resolve_chord,
+    resolve_key,
+)
 from macro_daemon.macros import DEFAULT_MACROS, MacroRunner  # noqa: E402
 from macro_daemon.profiles import (  # noqa: E402
     AutoclickerRule,
@@ -62,6 +68,26 @@ class TestKeyResolution(unittest.TestCase):
         self.assertFalse(is_valid_ev_key(ecodes.KEY_MAX))
         self.assertIn(ecodes.KEY_A, VALID_EV_KEYS)
         self.assertIn(ecodes.BTN_LEFT, VALID_EV_KEYS)
+
+    def test_resolve_chord_valid_and_invalid(self) -> None:
+        c1 = resolve_chord("ctrl+alt+k")
+        self.assertEqual(c1.modifiers, frozenset({"ctrl", "alt"}))
+        self.assertEqual(c1.key, ecodes.KEY_K)
+
+        c2 = resolve_chord("Shift+Super+Space")
+        self.assertEqual(c2.modifiers, frozenset({"shift", "super"}))
+        self.assertEqual(c2.key, ecodes.KEY_SPACE)
+
+        c3 = resolve_chord("lctrl+c")
+        self.assertEqual(c3.modifiers, frozenset({"lctrl"}))
+        self.assertEqual(c3.key, ecodes.KEY_C)
+
+        c4 = resolve_chord("f3")
+        self.assertEqual(c4, KeyChord(frozenset(), ecodes.KEY_F3))
+
+        for bad in ("ctrl+", "+k", "ctrl++k", "ctrl+lctrl+k", "unknown+k", "ctrl+shift"):
+            with self.assertRaises(ValueError):
+                resolve_chord(bad)
 
 
 class TestConfigAndProfiles(unittest.TestCase):
@@ -157,7 +183,7 @@ class TestWindowAndRemapper(unittest.TestCase):
             profile=editor_p,
             macro_runner=runner,
             pressed_keys=pressed,
-            suspend_key=ecodes.KEY_F3,
+            suspend_chord=KeyChord(frozenset(), ecodes.KEY_F3),
             grab_enabled=True,
         )
 
@@ -242,6 +268,169 @@ class TestWindowAndRemapper(unittest.TestCase):
         self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_F9, 2)))
         self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_F9, 0)))
         uinput.write.assert_not_called()
+
+
+class TestRemapperChords(unittest.TestCase):
+    """Verify modifier tracking, chord remaps, specificity, and clean restore."""
+
+    def test_chord_to_single_key_masks_and_restores_held_modifier(self) -> None:
+        profile = resolve_profile(
+            ProfileConfig(name="nav", key_remaps={"ctrl+h": "left"}),
+            is_global=True,
+        )
+        uinput = MagicMock()
+        pressed: set[int] = set()
+        runner = MacroRunner(uinput=uinput, pressed_keys=pressed)
+        remapper = Remapper(
+            uinput=uinput,
+            profile=profile,
+            macro_runner=runner,
+            pressed_keys=pressed,
+            grab_enabled=True,
+        )
+
+        # Hold LeftCtrl -> passes through
+        self.assertFalse(remapper.handle_event(_ev(ecodes.KEY_LEFTCTRL, 1)))
+        self.assertIn(ecodes.KEY_LEFTCTRL, pressed)
+
+        # Press H -> masks LeftCtrl (0) and emits KEY_LEFT (1)
+        uinput.write.reset_mock()
+        self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_H, 1)))
+        calls = [c.args for c in uinput.write.call_args_list]
+        self.assertIn((ecodes.EV_KEY, ecodes.KEY_LEFTCTRL, 0), calls)
+        self.assertIn((ecodes.EV_KEY, ecodes.KEY_LEFT, 1), calls)
+        self.assertNotIn(ecodes.KEY_LEFTCTRL, pressed)
+        self.assertIn(ecodes.KEY_LEFT, pressed)
+
+        # Release H while LeftCtrl is STILL physically held -> restores LeftCtrl (1)
+        uinput.write.reset_mock()
+        self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_H, 0)))
+        calls = [c.args for c in uinput.write.call_args_list]
+        self.assertIn((ecodes.EV_KEY, ecodes.KEY_LEFT, 0), calls)
+        self.assertIn((ecodes.EV_KEY, ecodes.KEY_LEFTCTRL, 1), calls)
+        self.assertIn(ecodes.KEY_LEFTCTRL, pressed)
+        self.assertNotIn(ecodes.KEY_LEFT, pressed)
+
+    def test_chord_does_not_restore_modifier_already_released(self) -> None:
+        profile = resolve_profile(
+            ProfileConfig(name="nav", key_remaps={"ctrl+h": "left"}),
+            is_global=True,
+        )
+        uinput = MagicMock()
+        pressed: set[int] = set()
+        runner = MacroRunner(uinput=uinput, pressed_keys=pressed)
+        remapper = Remapper(
+            uinput=uinput,
+            profile=profile,
+            macro_runner=runner,
+            pressed_keys=pressed,
+            grab_enabled=True,
+        )
+
+        remapper.handle_event(_ev(ecodes.KEY_LEFTCTRL, 1))
+        remapper.handle_event(_ev(ecodes.KEY_H, 1))
+
+        # User releases Ctrl BEFORE releasing H
+        remapper.handle_event(_ev(ecodes.KEY_LEFTCTRL, 0))
+        uinput.write.reset_mock()
+
+        remapper.handle_event(_ev(ecodes.KEY_H, 0))
+        calls = [c.args for c in uinput.write.call_args_list]
+        self.assertIn((ecodes.EV_KEY, ecodes.KEY_LEFT, 0), calls)
+        self.assertNotIn((ecodes.EV_KEY, ecodes.KEY_LEFTCTRL, 1), calls)
+        self.assertNotIn(ecodes.KEY_LEFTCTRL, pressed)
+
+    def test_single_key_to_chord_and_specificity_precedence(self) -> None:
+        profile = resolve_profile(
+            ProfileConfig(
+                name="combos",
+                key_remaps={
+                    "f8": "ctrl+c",
+                    "ctrl+k": "up",
+                    "ctrl+shift+k": "down",
+                },
+                suppressed_keys=("alt+f4",),
+            ),
+            is_global=True,
+        )
+        uinput = MagicMock()
+        pressed: set[int] = set()
+        runner = MacroRunner(uinput=uinput, pressed_keys=pressed)
+        remapper = Remapper(
+            uinput=uinput,
+            profile=profile,
+            macro_runner=runner,
+            pressed_keys=pressed,
+            grab_enabled=True,
+        )
+
+        # F8 -> emits Ctrl+C, then releases both
+        self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_F8, 1)))
+        calls = [c.args for c in uinput.write.call_args_list]
+        self.assertIn((ecodes.EV_KEY, ecodes.KEY_LEFTCTRL, 1), calls)
+        self.assertIn((ecodes.EV_KEY, ecodes.KEY_C, 1), calls)
+        uinput.write.reset_mock()
+        self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_F8, 0)))
+        calls = [c.args for c in uinput.write.call_args_list]
+        self.assertIn((ecodes.EV_KEY, ecodes.KEY_C, 0), calls)
+        self.assertIn((ecodes.EV_KEY, ecodes.KEY_LEFTCTRL, 0), calls)
+
+        # Ctrl+Shift+K matches ctrl+shift+k (down), NOT ctrl+k (up)
+        remapper.handle_event(_ev(ecodes.KEY_LEFTCTRL, 1))
+        remapper.handle_event(_ev(ecodes.KEY_LEFTSHIFT, 1))
+        uinput.write.reset_mock()
+        self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_K, 1)))
+        calls = [c.args for c in uinput.write.call_args_list]
+        self.assertIn((ecodes.EV_KEY, ecodes.KEY_DOWN, 1), calls)
+        self.assertNotIn((ecodes.EV_KEY, ecodes.KEY_UP, 1), calls)
+        remapper.handle_event(_ev(ecodes.KEY_K, 0))
+        remapper.handle_event(_ev(ecodes.KEY_LEFTSHIFT, 0))
+        remapper.handle_event(_ev(ecodes.KEY_LEFTCTRL, 0))
+
+        # Alt+F4 is suppressed; plain F4 passes through
+        remapper.handle_event(_ev(ecodes.KEY_LEFTALT, 1))
+        uinput.write.reset_mock()
+        self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_F4, 1)))
+        uinput.write.assert_not_called()
+        remapper.handle_event(_ev(ecodes.KEY_F4, 0))
+        remapper.handle_event(_ev(ecodes.KEY_LEFTALT, 0))
+
+        uinput.write.reset_mock()
+        self.assertFalse(remapper.handle_event(_ev(ecodes.KEY_F4, 1)))
+        uinput.write.assert_called_with(ecodes.EV_KEY, ecodes.KEY_F4, 1)
+
+    def test_chord_macro_and_chord_suspend_hotkey(self) -> None:
+        profile = resolve_profile(
+            ProfileConfig(name="macros", macro_bindings={"ctrl+alt+r": "macro_r"}),
+            is_global=True,
+        )
+        uinput = MagicMock()
+        pressed: set[int] = set()
+        runner = MagicMock()
+        remapper = Remapper(
+            uinput=uinput,
+            profile=profile,
+            macro_runner=runner,
+            pressed_keys=pressed,
+            suspend_chord=resolve_chord("ctrl+alt+f3"),
+            grab_enabled=True,
+        )
+
+        # Ctrl+Alt+R triggers macro_r and releases active modifiers
+        remapper.handle_event(_ev(ecodes.KEY_LEFTCTRL, 1))
+        remapper.handle_event(_ev(ecodes.KEY_LEFTALT, 1))
+        self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_R, 1)))
+        runner.trigger.assert_called_once_with("macro_r")
+        self.assertNotIn(ecodes.KEY_LEFTCTRL, pressed)
+        self.assertNotIn(ecodes.KEY_LEFTALT, pressed)
+        remapper.handle_event(_ev(ecodes.KEY_R, 0))
+
+        # Ctrl+Alt+F3 toggles suspend
+        self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_F3, 1)))
+        self.assertTrue(remapper.suspended)
+        remapper.handle_event(_ev(ecodes.KEY_F3, 0))
+        remapper.handle_event(_ev(ecodes.KEY_LEFTALT, 0))
+        remapper.handle_event(_ev(ecodes.KEY_LEFTCTRL, 0))
 
 
 class TestDevicesSafety(unittest.TestCase):

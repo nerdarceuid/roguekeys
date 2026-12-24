@@ -27,7 +27,7 @@ from macro_daemon.devices import (  # noqa: E402
     release_all_keys,
     ungrab_devices,
 )
-from macro_daemon.keys import resolve_key  # noqa: E402
+from macro_daemon.keys import KeyChord, resolve_chord  # noqa: E402
 from macro_daemon.macros import DEFAULT_MACROS, MacroRunner  # noqa: E402
 from macro_daemon.profiles import (  # noqa: E402
     ResolvedProfile,
@@ -39,7 +39,7 @@ from macro_daemon.window import WindowWatcher  # noqa: E402
 LOGGER = logging.getLogger(__name__)
 
 
-def _load_and_validate_config() -> tuple[int, ResolvedProfile, tuple[ResolvedProfile, ...]]:
+def _load_and_validate_config() -> tuple[KeyChord, ResolvedProfile, tuple[ResolvedProfile, ...]]:
     """Validate and resolve config.py settings into evdev-ready profiles."""
     if config.WINDOW_POLL_INTERVAL_SEC <= 0:
         raise ValueError(
@@ -48,12 +48,12 @@ def _load_and_validate_config() -> tuple[int, ResolvedProfile, tuple[ResolvedPro
     if not isinstance(config.VIRTUAL_DEVICE_NAME, str) or not config.VIRTUAL_DEVICE_NAME.strip():
         raise ValueError("VIRTUAL_DEVICE_NAME must be a non-empty string.")
 
-    suspend_key = resolve_key(config.SUSPEND_KEY)
+    suspend_chord = resolve_chord(config.SUSPEND_KEY)
     global_profile, window_profiles = validate_and_resolve_profiles(
         config.GLOBAL_PROFILE,
         config.WINDOW_PROFILES,
     )
-    return suspend_key, global_profile, window_profiles
+    return suspend_chord, global_profile, window_profiles
 
 
 async def _read_device_loop(
@@ -77,7 +77,7 @@ async def _read_device_loop(
 async def run_daemon(*, grab: bool = True) -> int:
     """Start the Wayland AutoHotkey daemon until SIGINT/SIGTERM."""
     try:
-        suspend_key, global_profile, window_profiles = _load_and_validate_config()
+        suspend_chord, global_profile, window_profiles = _load_and_validate_config()
     except ValueError as exc:
         LOGGER.error("Invalid configuration: %s", exc)
         return 1
@@ -97,7 +97,7 @@ async def run_daemon(*, grab: bool = True) -> int:
         LOGGER.error("No keyboard/mouse input devices accessible. Run --check-perms.")
         return 1
 
-    extra_keys: set[int] = {suspend_key}
+    extra_keys: set[int] = set(suspend_chord.referenced_key_codes())
     for profile in (global_profile, *window_profiles):
         extra_keys.update(profile.all_referenced_key_codes())
 
@@ -134,7 +134,7 @@ async def run_daemon(*, grab: bool = True) -> int:
             profile=global_profile,
             macro_runner=macro_runner,
             pressed_keys=pressed_keys,
-            suspend_key=suspend_key,
+            suspend_chord=suspend_chord,
             grab_enabled=grab,
             on_suspend_change=_on_suspend_change,
         )
@@ -228,12 +228,12 @@ def _cmd_list_devices() -> int:
 def _cmd_validate_config() -> int:
     """Validate config.py and print resolved profile summary."""
     try:
-        suspend_key, global_profile, window_profiles = _load_and_validate_config()
+        suspend_chord, global_profile, window_profiles = _load_and_validate_config()
     except ValueError as exc:
         print(f"FAIL: {exc}")
         return 1
 
-    print(f"OK: suspend_key={suspend_key}")
+    print(f"OK: suspend_hotkey={config.SUSPEND_KEY!r} (key={suspend_chord.key}, mods={sorted(suspend_chord.modifiers)})")
     print(
         f"OK: global profile {global_profile.name!r} "
         f"(remaps={len(global_profile.key_remaps)}, macros={len(global_profile.macro_bindings)})"
