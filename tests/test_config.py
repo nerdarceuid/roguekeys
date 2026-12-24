@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from evdev import ecodes
 
@@ -19,6 +20,8 @@ for path in (str(PROJECT_ROOT), str(SRC_DIR)):
 
 import config  # noqa: E402
 from macro_daemon.autoclicker import Autoclicker, LoggingNotifier  # noqa: E402
+from macro_daemon.desktop import install_desktop_entry, resolve_config_path  # noqa: E402
+from macro_daemon.gui import run_gui  # noqa: E402
 from macro_daemon.main import DaemonController, load_config_from_path  # noqa: E402
 from macro_daemon.devices import (  # noqa: E402
     build_virtual_capabilities,
@@ -46,10 +49,13 @@ from macro_daemon.macros import (  # noqa: E402
 )
 from macro_daemon.profiles import (  # noqa: E402
     AutoclickerRule,
+    OverlayConfig,
     ProfileConfig,
     WindowMatcher,
+    compute_overlay_position,
     resolve_profile,
     validate_and_resolve_profiles,
+    validate_overlay_config,
 )
 from macro_daemon.remapper import Remapper  # noqa: E402
 from macro_daemon.window import WindowWatcher  # noqa: E402
@@ -578,6 +584,36 @@ class TestAutoclickerAsync(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(ecodes.BTN_LEFT, pressed)
         self.assertTrue(any(c.args == (ecodes.EV_KEY, ecodes.BTN_LEFT, 1) for c in uinput.write.call_args_list))
 
+    async def test_hold_delay_behaves_like_single_click_when_released_early(self) -> None:
+        profile = resolve_profile(
+            ProfileConfig(
+                name="hold-delay",
+                autoclicker=AutoclickerRule(
+                    enabled=True,
+                    toggle_keys=("xbutton2",),
+                    trigger_key="lbutton",
+                    cps=40.0,
+                    hold_delay_sec=0.2,
+                    notify=False,
+                ),
+            ),
+            is_global=True,
+        )
+        uinput = MagicMock()
+        pressed: set[int] = set()
+        clicker = Autoclicker(uinput=uinput, rule=profile.autoclicker, pressed_keys=pressed)
+        clicker.handle_event(_ev(ecodes.BTN_EXTRA, 1))
+        clicker.handle_event(_ev(ecodes.BTN_LEFT, 1))
+        await asyncio.sleep(0.02)
+        clicker.handle_event(_ev(ecodes.BTN_LEFT, 0))
+        await clicker.stop()
+
+        presses = [c.args for c in uinput.write.call_args_list if c.args == (ecodes.EV_KEY, ecodes.BTN_LEFT, 1)]
+        releases = [c.args for c in uinput.write.call_args_list if c.args == (ecodes.EV_KEY, ecodes.BTN_LEFT, 0)]
+        self.assertEqual(len(presses), 1)
+        self.assertEqual(len(releases), 1)
+        self.assertNotIn(ecodes.BTN_LEFT, pressed)
+
 
 class TestMacroDSLAndRunner(unittest.IsolatedAsyncioTestCase):
     """Verify Phase 4 declarative macro DSL validation, execution, and cleanup."""
@@ -816,12 +852,83 @@ class TestHotReloadAndController(unittest.TestCase):
             )
             # Ensure mtime_ns differs even on fast tmpfs
             old_mtime = controller._last_mtime_ns or 0  # noqa: SLF001
-            import os
             os.utime(cfg_path, ns=(old_mtime + 1_000_000, old_mtime + 1_000_000))
             self.assertTrue(controller.check_file_changed())
             self.assertFalse(controller.check_file_changed())
             self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_A, 1)))
             self.assertIn(ecodes.KEY_C, pressed)
+
+
+class TestOverlayAndDesktopIntegration(unittest.TestCase):
+    """Verify Phase 6 overlay config, positioning math, XDG config lookup, and desktop launcher."""
+
+    def test_overlay_config_validation_and_positioning(self) -> None:
+        cfg = validate_overlay_config(OverlayConfig(width=100, height=100, anchor="right-center", margin=10))
+        # Matches AHK: ScreenWidth - 110, (ScreenHeight // 2) - 50
+        self.assertEqual(compute_overlay_position(1920, 1080, cfg), (1810, 490))
+        self.assertEqual(
+            compute_overlay_position(1920, 1080, OverlayConfig(anchor="top-left", margin=15)),
+            (15, 15),
+        )
+        self.assertEqual(
+            compute_overlay_position(1920, 1080, OverlayConfig(width=100, height=100, anchor="bottom-right", margin=10)),
+            (1810, 970),
+        )
+        self.assertEqual(
+            compute_overlay_position(1920, 1080, OverlayConfig(anchor=(250, 300))),
+            (250, 300),
+        )
+
+        for bad in (
+            OverlayConfig(width=0),
+            OverlayConfig(height=-5),
+            OverlayConfig(margin=-1),
+            OverlayConfig(anchor="center"),
+            OverlayConfig(anchor=(-1, 10)),  # type: ignore[arg-type]
+            OverlayConfig(on_color=""),
+        ):
+            with self.assertRaises(ValueError):
+                validate_overlay_config(bad)
+
+    def test_resolve_config_path_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo_cfg = tmp_path / "repo_config.py"
+            repo_cfg.write_text("# repo\n", encoding="utf-8")
+            explicit_cfg = tmp_path / "explicit.py"
+            explicit_cfg.write_text("# explicit\n", encoding="utf-8")
+            xdg_home = tmp_path / "xdg"
+            xdg_cfg = xdg_home / "roguekeys" / "config.py"
+
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg_home)}):
+                # Falls back to repo_cfg when XDG file does not exist
+                self.assertEqual(resolve_config_path(None, repo_cfg), repo_cfg)
+
+                # Prefers XDG config once it exists
+                xdg_cfg.parent.mkdir(parents=True, exist_ok=True)
+                xdg_cfg.write_text("# xdg\n", encoding="utf-8")
+                self.assertEqual(resolve_config_path(None, repo_cfg), xdg_cfg)
+
+                # Explicit --config wins over XDG
+                self.assertEqual(resolve_config_path(explicit_cfg, repo_cfg), explicit_cfg.resolve())
+
+    def test_install_desktop_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            apps_dir = Path(tmp) / "applications"
+            desktop_file = install_desktop_entry(
+                project_root=PROJECT_ROOT,
+                applications_dir=apps_dir,
+                python_executable=Path("/usr/bin/python3"),
+            )
+            self.assertTrue(desktop_file.is_file())
+            content = desktop_file.read_text(encoding="utf-8")
+            self.assertIn("Name=RogueKeys", content)
+            self.assertIn("--gui", content)
+            self.assertIn("Terminal=false", content)
+
+    def test_run_gui_fails_gracefully_without_pyqt6(self) -> None:
+        with patch("macro_daemon.gui._require_pyqt6", side_effect=RuntimeError("PyQt6 missing")):
+            self.assertEqual(run_gui(), 1)
 
 
 if __name__ == "__main__":
