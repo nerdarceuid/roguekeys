@@ -1,4 +1,4 @@
-"""CLI entry point and async daemon orchestrator."""
+"""CLI entry point, hot-reload controller, and async daemon orchestrator."""
 
 from __future__ import annotations
 
@@ -7,7 +7,9 @@ import asyncio
 import logging
 import signal
 import sys
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import evdev
 
@@ -16,7 +18,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-import config  # noqa: E402
+import config as default_config_module  # noqa: E402
 from macro_daemon.autoclicker import Autoclicker, LoggingNotifier  # noqa: E402
 from macro_daemon.devices import (  # noqa: E402
     check_permissions,
@@ -27,9 +29,10 @@ from macro_daemon.devices import (  # noqa: E402
     release_all_keys,
     ungrab_devices,
 )
-from macro_daemon.keys import KeyChord, resolve_chord  # noqa: E402
+from macro_daemon.keys import KeyChord, KeySpec, resolve_chord  # noqa: E402
 from macro_daemon.macros import DEFAULT_MACROS, MacroRunner  # noqa: E402
 from macro_daemon.profiles import (  # noqa: E402
+    ProfileConfig,
     ResolvedProfile,
     validate_and_resolve_profiles,
 )
@@ -38,22 +41,211 @@ from macro_daemon.window import WindowWatcher  # noqa: E402
 
 LOGGER = logging.getLogger(__name__)
 
+DEFAULT_CONFIG_PATH = _PROJECT_ROOT / "config.py"
 
-def _load_and_validate_config() -> tuple[KeyChord, ResolvedProfile, tuple[ResolvedProfile, ...]]:
-    """Validate and resolve config.py settings into evdev-ready profiles."""
-    if config.WINDOW_POLL_INTERVAL_SEC <= 0:
-        raise ValueError(
-            f"WINDOW_POLL_INTERVAL_SEC must be > 0 (got {config.WINDOW_POLL_INTERVAL_SEC!r})."
-        )
-    if not isinstance(config.VIRTUAL_DEVICE_NAME, str) or not config.VIRTUAL_DEVICE_NAME.strip():
+
+@dataclass(frozen=True)
+class LoadedConfig:
+    """Validated snapshot of user configuration."""
+
+    virtual_device_name: str
+    poll_interval_sec: float
+    suspend_key_label: KeySpec
+    suspend_chord: KeyChord
+    grab_devices: bool
+    notify_send: bool
+    auto_reload: bool
+    reload_interval_sec: float
+    global_profile: ResolvedProfile
+    window_profiles: tuple[ResolvedProfile, ...]
+
+
+def _validate_namespace(ns: dict[str, Any]) -> LoadedConfig:
+    """Validate and resolve a config namespace dictionary into a LoadedConfig."""
+    virtual_device_name = ns.get("VIRTUAL_DEVICE_NAME")
+    if not isinstance(virtual_device_name, str) or not virtual_device_name.strip():
         raise ValueError("VIRTUAL_DEVICE_NAME must be a non-empty string.")
 
-    suspend_chord = resolve_chord(config.SUSPEND_KEY)
+    poll_interval = ns.get("WINDOW_POLL_INTERVAL_SEC")
+    if isinstance(poll_interval, bool) or not isinstance(poll_interval, (int, float)) or poll_interval <= 0:
+        raise ValueError(f"WINDOW_POLL_INTERVAL_SEC must be > 0 (got {poll_interval!r}).")
+
+    reload_interval = ns.get("RELOAD_INTERVAL_SEC", 1.0)
+    if (
+        isinstance(reload_interval, bool)
+        or not isinstance(reload_interval, (int, float))
+        or reload_interval <= 0
+    ):
+        raise ValueError(f"RELOAD_INTERVAL_SEC must be > 0 (got {reload_interval!r}).")
+
+    suspend_key_label = ns.get("SUSPEND_KEY")
+    if suspend_key_label is None:
+        raise ValueError("SUSPEND_KEY must be defined.")
+    suspend_chord = resolve_chord(suspend_key_label)
+
+    global_profile_cfg = ns.get("GLOBAL_PROFILE")
+    if not isinstance(global_profile_cfg, ProfileConfig):
+        raise ValueError("GLOBAL_PROFILE must be a ProfileConfig instance.")
+
+    window_profiles_cfg = ns.get("WINDOW_PROFILES", ())
     global_profile, window_profiles = validate_and_resolve_profiles(
-        config.GLOBAL_PROFILE,
-        config.WINDOW_PROFILES,
+        global_profile_cfg,
+        window_profiles_cfg,
     )
-    return suspend_chord, global_profile, window_profiles
+
+    return LoadedConfig(
+        virtual_device_name=virtual_device_name,
+        poll_interval_sec=float(poll_interval),
+        suspend_key_label=suspend_key_label,
+        suspend_chord=suspend_chord,
+        grab_devices=bool(ns.get("GRAB_DEVICES", True)),
+        notify_send=bool(ns.get("NOTIFY_SEND", True)),
+        auto_reload=bool(ns.get("AUTO_RELOAD", True)),
+        reload_interval_sec=float(reload_interval),
+        global_profile=global_profile,
+        window_profiles=window_profiles,
+    )
+
+
+def load_config_from_path(config_path: Path = DEFAULT_CONFIG_PATH) -> LoadedConfig:
+    """Compile and execute config.py in an isolated namespace without mutating live state."""
+    source = config_path.read_text(encoding="utf-8")
+    code_obj = compile(source, str(config_path), "exec")
+    namespace: dict[str, Any] = {
+        "__file__": str(config_path),
+        "__name__": "_roguekeys_config_reload",
+    }
+    exec(code_obj, namespace)
+    return _validate_namespace(namespace)
+
+
+def _warn_unregistered_macros(loaded: LoadedConfig) -> None:
+    """Warn if any profile references an unregistered macro name."""
+    for profile in (loaded.global_profile, *loaded.window_profiles):
+        for macro_binding in profile.macro_bindings.values():
+            if isinstance(macro_binding, str) and macro_binding not in DEFAULT_MACROS:
+                LOGGER.warning(
+                    "Profile %r references unregistered macro %r (add it to macros.py).",
+                    profile.name,
+                    macro_binding,
+                )
+
+
+class DaemonController:
+    """Coordinates live config hot-reload and file-watch polling with safe rollback."""
+
+    def __init__(
+        self,
+        config_path: Path,
+        initial_config: LoadedConfig,
+        window_watcher: WindowWatcher,
+        remapper: Remapper,
+        autoclicker: Autoclicker,
+        notifier: LoggingNotifier,
+    ) -> None:
+        self._config_path = config_path
+        self._current_config = initial_config
+        self._window_watcher = window_watcher
+        self._remapper = remapper
+        self._autoclicker = autoclicker
+        self._notifier = notifier
+
+        self._last_mtime_ns: int | None = self._read_mtime_ns()
+        self._notify_tasks: set[asyncio.Task[None]] = set()
+        self._watch_task: asyncio.Task[None] | None = None
+
+    @property
+    def current_config(self) -> LoadedConfig:
+        """Return the currently active validated configuration."""
+        return self._current_config
+
+    def _read_mtime_ns(self) -> int | None:
+        """Return config_path nanosecond modification time, or None if unavailable."""
+        try:
+            return self._config_path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _emit_notification(self, title: str, message: str) -> None:
+        """Schedule a non-blocking status notification if an event loop is running."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            LOGGER.info("[%s] %s", title, message)
+            return
+
+        task = asyncio.create_task(self._notifier.notify(title, message), name="reload-notify")
+        self._notify_tasks.add(task)
+        task.add_done_callback(self._notify_tasks.discard)
+
+    def reload(self) -> bool:
+        """Reload config_path safely; roll back to previous config if validation fails."""
+        try:
+            next_config = load_config_from_path(self._config_path)
+        except Exception as exc:
+            LOGGER.error("Config reload failed (keeping previous config): %s", exc)
+            self._emit_notification("RogueKeys", f"Config reload failed: {exc}")
+            return False
+
+        _warn_unregistered_macros(next_config)
+
+        if next_config.virtual_device_name != self._current_config.virtual_device_name:
+            LOGGER.warning(
+                "VIRTUAL_DEVICE_NAME change (%r -> %r) requires a daemon restart.",
+                self._current_config.virtual_device_name,
+                next_config.virtual_device_name,
+            )
+
+        self._notifier.set_use_notify_send(next_config.notify_send)
+        self._remapper.set_suspend_chord(next_config.suspend_chord)
+        active_profile = self._window_watcher.update_profiles(
+            global_profile=next_config.global_profile,
+            window_profiles=next_config.window_profiles,
+            poll_interval_sec=next_config.poll_interval_sec,
+        )
+        self._remapper.set_profile(active_profile)
+        self._autoclicker.set_rule(active_profile.autoclicker)
+
+        self._current_config = next_config
+        self._last_mtime_ns = self._read_mtime_ns()
+        LOGGER.info("Reloaded config cleanly (active profile=%s).", active_profile.name)
+        self._emit_notification("RogueKeys", f"Config reloaded (profile: {active_profile.name})")
+        return True
+
+    def check_file_changed(self) -> bool:
+        """Check whether config_path mtime changed since last check and reload if so."""
+        current_mtime = self._read_mtime_ns()
+        if current_mtime is None or current_mtime == self._last_mtime_ns:
+            return False
+        self._last_mtime_ns = current_mtime
+        return self.reload()
+
+    async def _watch_loop(self) -> None:
+        """Periodically poll config_path for edits."""
+        while True:
+            await asyncio.sleep(self._current_config.reload_interval_sec)
+            self.check_file_changed()
+
+    def start_watching(self) -> None:
+        """Start the background config file-watch loop."""
+        if self._watch_task is None or self._watch_task.done():
+            self._watch_task = asyncio.create_task(self._watch_loop(), name="config-watcher")
+
+    async def stop(self) -> None:
+        """Stop file-watching and cancel any pending reload notifications."""
+        if self._watch_task is not None and not self._watch_task.done():
+            self._watch_task.cancel()
+            try:
+                await self._watch_task
+            except asyncio.CancelledError:
+                pass
+        self._watch_task = None
+
+        for task in list(self._notify_tasks):
+            task.cancel()
+        if self._notify_tasks:
+            await asyncio.gather(*self._notify_tasks, return_exceptions=True)
+        self._notify_tasks.clear()
 
 
 async def _read_device_loop(
@@ -74,31 +266,24 @@ async def _read_device_loop(
         raise
 
 
-async def run_daemon(*, grab: bool = True) -> int:
+async def run_daemon(*, grab: bool = True, watch: bool = True) -> int:
     """Start the Wayland AutoHotkey daemon until SIGINT/SIGTERM."""
+    config_path = Path(getattr(default_config_module, "__file__", DEFAULT_CONFIG_PATH))
     try:
-        suspend_chord, global_profile, window_profiles = _load_and_validate_config()
-    except ValueError as exc:
+        loaded = load_config_from_path(config_path)
+    except Exception as exc:
         LOGGER.error("Invalid configuration: %s", exc)
         return 1
 
-    # Warn early if any profile references an unregistered macro name.
-    for profile in (global_profile, *window_profiles):
-        for macro_binding in profile.macro_bindings.values():
-            if isinstance(macro_binding, str) and macro_binding not in DEFAULT_MACROS:
-                LOGGER.warning(
-                    "Profile %r references unregistered macro %r (add it to macros.py).",
-                    profile.name,
-                    macro_binding,
-                )
+    _warn_unregistered_macros(loaded)
 
-    devices = discover_target_devices(config.VIRTUAL_DEVICE_NAME)
+    devices = discover_target_devices(loaded.virtual_device_name)
     if not devices:
         LOGGER.error("No keyboard/mouse input devices accessible. Run --check-perms.")
         return 1
 
-    extra_keys: set[int] = set(suspend_chord.referenced_key_codes())
-    for profile in (global_profile, *window_profiles):
+    extra_keys: set[int] = set(loaded.suspend_chord.referenced_key_codes())
+    for profile in (loaded.global_profile, *loaded.window_profiles):
         extra_keys.update(profile.all_referenced_key_codes())
 
     uinput: evdev.UInput | None = None
@@ -108,18 +293,19 @@ async def run_daemon(*, grab: bool = True) -> int:
     autoclicker: Autoclicker | None = None
     macro_runner: MacroRunner | None = None
     window_watcher: WindowWatcher | None = None
+    controller: DaemonController | None = None
 
     try:
         uinput = create_virtual_device(
-            config.VIRTUAL_DEVICE_NAME,
+            loaded.virtual_device_name,
             devices=devices,
             extra_key_codes=extra_keys,
         )
 
-        notifier = LoggingNotifier(use_notify_send=config.NOTIFY_SEND)
+        notifier = LoggingNotifier(use_notify_send=loaded.notify_send)
         autoclicker = Autoclicker(
             uinput=uinput,
-            rule=global_profile.autoclicker,
+            rule=loaded.global_profile.autoclicker,
             notifier=notifier,
             pressed_keys=pressed_keys,
         )
@@ -131,10 +317,10 @@ async def run_daemon(*, grab: bool = True) -> int:
 
         remapper = Remapper(
             uinput=uinput,
-            profile=global_profile,
+            profile=loaded.global_profile,
             macro_runner=macro_runner,
             pressed_keys=pressed_keys,
-            suspend_chord=suspend_chord,
+            suspend_chord=loaded.suspend_chord,
             grab_enabled=grab,
             on_suspend_change=_on_suspend_change,
         )
@@ -145,10 +331,19 @@ async def run_daemon(*, grab: bool = True) -> int:
                 autoclicker.set_rule(next_profile.autoclicker)
 
         window_watcher = WindowWatcher(
-            global_profile=global_profile,
-            window_profiles=window_profiles,
-            poll_interval_sec=config.WINDOW_POLL_INTERVAL_SEC,
+            global_profile=loaded.global_profile,
+            window_profiles=loaded.window_profiles,
+            poll_interval_sec=loaded.poll_interval_sec,
             on_profile_change=_on_profile_change,
+        )
+
+        controller = DaemonController(
+            config_path=config_path,
+            initial_config=loaded,
+            window_watcher=window_watcher,
+            remapper=remapper,
+            autoclicker=autoclicker,
+            notifier=notifier,
         )
 
         if grab:
@@ -164,8 +359,13 @@ async def run_daemon(*, grab: bool = True) -> int:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, stop_event.set)
+        if hasattr(signal, "SIGHUP"):
+            loop.add_signal_handler(signal.SIGHUP, controller.reload)
 
         window_watcher.start()
+        if watch and loaded.auto_reload:
+            controller.start_watching()
+
         reader_tasks = [
             asyncio.create_task(
                 _read_device_loop(dev, autoclicker, remapper),
@@ -175,10 +375,11 @@ async def run_daemon(*, grab: bool = True) -> int:
         ]
 
         LOGGER.info(
-            "Daemon started (profile=%s, grab=%s, suspend=%s). Press Ctrl+C to exit.",
+            "Daemon started (profile=%s, grab=%s, auto_reload=%s, suspend=%s). Press Ctrl+C to exit.",
             window_watcher.active_profile.name,
             grab,
-            config.SUSPEND_KEY,
+            watch and loaded.auto_reload,
+            loaded.suspend_key_label,
         )
         await stop_event.wait()
         return 0
@@ -189,6 +390,8 @@ async def run_daemon(*, grab: bool = True) -> int:
         if reader_tasks:
             await asyncio.gather(*reader_tasks, return_exceptions=True)
 
+        if controller is not None:
+            await controller.stop()
         if autoclicker is not None:
             await autoclicker.stop()
         if macro_runner is not None:
@@ -214,7 +417,7 @@ async def run_daemon(*, grab: bool = True) -> int:
 
 def _cmd_list_devices() -> int:
     """Print connected input devices excluding our virtual UInput device."""
-    devices = list_input_devices(config.VIRTUAL_DEVICE_NAME)
+    devices = list_input_devices(default_config_module.VIRTUAL_DEVICE_NAME)
     if not devices:
         print("No readable input devices found.")
         return 1
@@ -227,18 +430,23 @@ def _cmd_list_devices() -> int:
 
 def _cmd_validate_config() -> int:
     """Validate config.py and print resolved profile summary."""
+    config_path = Path(getattr(default_config_module, "__file__", DEFAULT_CONFIG_PATH))
     try:
-        suspend_chord, global_profile, window_profiles = _load_and_validate_config()
-    except ValueError as exc:
+        loaded = load_config_from_path(config_path)
+    except Exception as exc:
         print(f"FAIL: {exc}")
         return 1
 
-    print(f"OK: suspend_hotkey={config.SUSPEND_KEY!r} (key={suspend_chord.key}, mods={sorted(suspend_chord.modifiers)})")
     print(
-        f"OK: global profile {global_profile.name!r} "
-        f"(remaps={len(global_profile.key_remaps)}, macros={len(global_profile.macro_bindings)})"
+        f"OK: suspend_hotkey={loaded.suspend_key_label!r} "
+        f"(key={loaded.suspend_chord.key}, mods={sorted(loaded.suspend_chord.modifiers)})"
     )
-    for profile in window_profiles:
+    print(
+        f"OK: global profile {loaded.global_profile.name!r} "
+        f"(remaps={len(loaded.global_profile.key_remaps)}, "
+        f"macros={len(loaded.global_profile.macro_bindings)})"
+    )
+    for profile in loaded.window_profiles:
         print(
             f"OK: window profile {profile.name!r} "
             f"(remaps={len(profile.key_remaps)}, macros={len(profile.macro_bindings)}, "
@@ -279,6 +487,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run without exclusively grabbing input devices (debugging only).",
     )
+    parser.add_argument(
+        "--no-watch",
+        action="store_true",
+        help="Disable automatic config.py reload on file save (SIGHUP still works).",
+    )
     return parser
 
 
@@ -297,7 +510,12 @@ def cli_entrypoint() -> int:
     if args.validate_config:
         return _cmd_validate_config()
     if args.run:
-        return asyncio.run(run_daemon(grab=config.GRAB_DEVICES and not args.no_grab))
+        return asyncio.run(
+            run_daemon(
+                grab=default_config_module.GRAB_DEVICES and not args.no_grab,
+                watch=not args.no_watch,
+            )
+        )
     return 0
 
 
