@@ -222,15 +222,8 @@ class DaemonController:
         self._notify_tasks.add(task)
         task.add_done_callback(self._notify_tasks.discard)
 
-    def reload(self) -> bool:
-        """Reload config_path safely; roll back to previous config if validation fails."""
-        try:
-            next_config = load_config_from_path(self._config_path)
-        except Exception as exc:
-            LOGGER.error("Config reload failed (keeping previous config): %s", exc)
-            self._emit_notification("RogueKeys", f"Config reload failed: {exc}")
-            return False
-
+    def _apply_loaded_config(self, next_config: LoadedConfig) -> ResolvedProfile:
+        """Apply a validated LoadedConfig to all live daemon modules."""
         _warn_unregistered_macros(next_config)
 
         if next_config.virtual_device_name != self._current_config.virtual_device_name:
@@ -255,9 +248,36 @@ class DaemonController:
         if self._on_overlay_change is not None:
             self._on_overlay_change(next_config.overlay)
         self._emit_status()
+        return active_profile
 
+    def reload(self) -> bool:
+        """Reload config_path safely; roll back to previous config if validation fails."""
+        try:
+            next_config = load_config_from_path(self._config_path)
+        except Exception as exc:
+            LOGGER.error("Config reload failed (keeping previous config): %s", exc)
+            self._emit_notification("RogueKeys", f"Config reload failed: {exc}")
+            return False
+
+        active_profile = self._apply_loaded_config(next_config)
         LOGGER.info("Reloaded config cleanly (active profile=%s).", active_profile.name)
         self._emit_notification("RogueKeys", f"Config reloaded (profile: {active_profile.name})")
+        return True
+
+    def switch_config(self, new_config_path: Path) -> bool:
+        """Switch to a different config file live; keep current config if loading fails."""
+        resolved = new_config_path.expanduser().resolve()
+        try:
+            next_config = load_config_from_path(resolved)
+        except Exception as exc:
+            LOGGER.error("Failed to switch config to %s: %s", resolved, exc)
+            self._emit_notification("RogueKeys", f"Config switch failed ({resolved.name}): {exc}")
+            return False
+
+        self._config_path = resolved
+        active_profile = self._apply_loaded_config(next_config)
+        LOGGER.info("Switched config to %s (active profile=%s).", resolved, active_profile.name)
+        self._emit_notification("RogueKeys", f"Config: {resolved.stem} ({active_profile.name})")
         return True
 
     def check_file_changed(self) -> bool:
