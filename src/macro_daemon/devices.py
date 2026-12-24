@@ -102,13 +102,16 @@ def discover_target_devices(virtual_device_name: str) -> list[evdev.InputDevice]
 def build_virtual_capabilities(
     devices: Iterable[evdev.InputDevice] = (),
     extra_key_codes: Iterable[int] = (),
+    *,
+    include_all_valid_keys: bool = True,
 ) -> dict[int, list[int]]:
     """Build sanitized UInput capabilities from target devices and profile key codes.
 
     Excludes invalid/sentinel codes (KEY_RESERVED, KEY_MAX, KEY_CNT) so libinput
     and KDE Plasma classify the virtual keyboard/mouse cleanly.
     """
-    key_codes: set[int] = {code for code in extra_key_codes if code in VALID_EV_KEYS}
+    key_codes: set[int] = set(VALID_EV_KEYS) if include_all_valid_keys else set()
+    key_codes.update(code for code in extra_key_codes if code in VALID_EV_KEYS)
     rel_codes: set[int] = set(_DEFAULT_REL_CODES)
 
     for dev in devices:
