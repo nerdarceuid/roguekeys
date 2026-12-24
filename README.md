@@ -1,6 +1,14 @@
-# Wayland Macro & Autoclicker Daemon
+# RogueKeys
 
-A lightweight, native Wayland input automation daemon written in Python using `evdev`, `evdev.UInput`, `asyncio`, and `kdotool`. Designed to replace AutoHotkey v2 scripts for Roblox (via Sober) on KDE Plasma 6 (Wayland).
+RogueKeys is a lightweight, native Wayland input automation and keybinding daemon written in Python—an AutoHotkey-like tool for Linux. It reads raw hardware input via `evdev` and injects remapped keys, modifier chords, multi-step macros, and rapid-fire clicks through a virtual `UInput` device. Using `kdotool` on KDE Plasma Wayland, bindings can apply globally or switch automatically per active window.
+
+## Features
+
+- **Global & Per-Window Profiles:** Define a global default profile alongside per-window profiles matched by window title or class (case-insensitive substring or regex).
+- **True Key & Chord Remapping:** Exclusively grabs physical keyboards/mice with safe `UInput` pass-through so remapped or suppressed keys never leak the original keypress, with full modifier tracking (`Ctrl`, `Shift`, `Alt`, `Super`).
+- **Declarative AHK-Style Macros:** Write multi-step sequences directly in `config.py` using `tap`, `click`, `hold`, `sleep`, `rand_sleep`, and `repeat`, or write custom `async` Python macros in `macros.py`.
+- **Configurable Rapid-Fire / Autoclicker:** Toggle rapid clicking on any trigger key or mouse button with customizable CPS and randomized jitter.
+- **Safety & Context Controls:** Global suspend/resume hotkey, optional per-profile pause keys (e.g., pausing remaps while typing in chat), and guaranteed device ungrabbing + key release on `SIGINT`/`SIGTERM`.
 
 ## Requirements
 
@@ -45,15 +53,7 @@ The daemon reads raw input devices (`/dev/input/event*`) and writes virtual even
   PYTHONPATH=src python3 -m macro_daemon.main --run
   ```
 
-## Configuration
-
-- Edit `config.py` to customize:
-  - `TARGET_WINDOW_KEYWORDS` (`sober`, `roblox`)
-  - `AUTOCLICKER` toggle buttons (`BTN_EXTRA`, `BTN_MIDDLE`), trigger (`BTN_LEFT`), and `cps`
-  - `REMAPPER` suspend key (`KEY_F3`), chat pause/resume keys, `key_remaps`, and `macro_triggers`
-- Edit `src/macro_daemon/macros.py` to implement async macro sequences for `r`, `x`, or additional triggers.
-
 ## Troubleshooting
 
 - **Permission denied on `/dev/input/event*` or `/dev/uinput`:** Re-run `--check-perms` and ensure your session has the `input` group (`id -nG`).
-- **Remaps not firing in Sober/Roblox:** Verify `kdotool getactivewindow getwindowname` prints a title matching `TARGET_WINDOW_KEYWORDS` while the game is focused.
+- **Window profile not matching:** Verify `kdotool getactivewindow getwindowname` and `kdotool getactivewindow getwindowclassname` output matches your profile's `WindowMatcher` rules while the target window is focused.
