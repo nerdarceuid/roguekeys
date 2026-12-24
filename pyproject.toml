@@ -12,8 +12,14 @@ dependencies = [
     "evdev>=1.6.0",
 ]
 
+[project.optional-dependencies]
+gui = [
+    "PyQt6>=6.6.0",
+]
+
 [project.scripts]
 macro-daemon = "macro_daemon.main:cli_entrypoint"
+roguekeys = "macro_daemon.main:cli_entrypoint"
 
 [tool.setuptools.packages.find]
 where = ["src"]
