@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=RogueKeys
+GenericName=Wayland AutoHotkey Daemon
+Comment=Native Wayland key remapper, macro engine, and autoclicker
+Exec=macro-daemon --gui
+Icon=input-keyboard
+Terminal=false
+Categories=Utility;
+StartupNotify=false
