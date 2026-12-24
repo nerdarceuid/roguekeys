@@ -20,7 +20,11 @@ for path in (str(PROJECT_ROOT), str(SRC_DIR)):
 
 import config  # noqa: E402
 from macro_daemon.autoclicker import Autoclicker, LoggingNotifier  # noqa: E402
-from macro_daemon.desktop import install_desktop_entry, resolve_config_path  # noqa: E402
+from macro_daemon.desktop import (  # noqa: E402
+    discover_config_presets,
+    install_desktop_entry,
+    resolve_config_path,
+)
 from macro_daemon.gui import run_gui  # noqa: E402
 from macro_daemon.main import DaemonController, load_config_from_path  # noqa: E402
 from macro_daemon.devices import (  # noqa: E402
@@ -929,6 +933,72 @@ class TestOverlayAndDesktopIntegration(unittest.TestCase):
     def test_run_gui_fails_gracefully_without_pyqt6(self) -> None:
         with patch("macro_daemon.gui._require_pyqt6", side_effect=RuntimeError("PyQt6 missing")):
             self.assertEqual(run_gui(), 1)
+
+    def test_discover_config_presets_and_live_switch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            xdg_home = tmp_path / "xdg"
+            xdg_configs = xdg_home / "roguekeys" / "configs"
+            xdg_configs.mkdir(parents=True, exist_ok=True)
+
+            preset_a = tmp_path / "config.py"
+            preset_b = xdg_configs / "custom.py"
+            broken = xdg_configs / "broken.py"
+
+            header = (
+                f"import sys\n"
+                f"sys.path.insert(0, {str(SRC_DIR)!r})\n"
+                "from macro_daemon.profiles import ProfileConfig\n"
+                "VIRTUAL_DEVICE_NAME = 'test-uinput'\n"
+                "WINDOW_POLL_INTERVAL_SEC = 0.25\n"
+                "SUSPEND_KEY = 'f3'\n"
+                "WINDOW_PROFILES = ()\n"
+            )
+            preset_a.write_text(header + "GLOBAL_PROFILE = ProfileConfig(name='p1', key_remaps={'a': 'b'})\n", encoding="utf-8")
+            preset_b.write_text(header + "GLOBAL_PROFILE = ProfileConfig(name='p2', key_remaps={'a': 'd'})\n", encoding="utf-8")
+            broken.write_text("invalid syntax (\n", encoding="utf-8")
+
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg_home)}):
+                presets = discover_config_presets(preset_a, preset_a)
+                self.assertIn(preset_a.resolve(), presets)
+                self.assertIn(preset_b.resolve(), presets)
+
+            initial = load_config_from_path(preset_a)
+            uinput = MagicMock()
+            pressed: set[int] = set()
+            notifier = LoggingNotifier(use_notify_send=False)
+            autoclicker = Autoclicker(uinput=uinput, rule=initial.global_profile.autoclicker, notifier=notifier)
+            runner = MacroRunner(uinput=uinput, pressed_keys=pressed)
+            remapper = Remapper(
+                uinput=uinput,
+                profile=initial.global_profile,
+                macro_runner=runner,
+                pressed_keys=pressed,
+                suspend_chord=initial.suspend_chord,
+            )
+            watcher = WindowWatcher(
+                global_profile=initial.global_profile,
+                window_profiles=initial.window_profiles,
+                on_profile_change=remapper.set_profile,
+            )
+            controller = DaemonController(
+                config_path=preset_a,
+                initial_config=initial,
+                window_watcher=watcher,
+                remapper=remapper,
+                autoclicker=autoclicker,
+                notifier=notifier,
+            )
+
+            # Switching to broken preset fails cleanly and keeps preset_a
+            self.assertFalse(controller.switch_config(broken))
+            self.assertEqual(controller.config_path, preset_a)
+
+            # Switching to preset_b succeeds live
+            self.assertTrue(controller.switch_config(preset_b))
+            self.assertEqual(controller.config_path, preset_b.resolve())
+            self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_A, 1)))
+            self.assertIn(ecodes.KEY_D, pressed)
 
 
 if __name__ == "__main__":
