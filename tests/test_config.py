@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -17,7 +18,8 @@ for path in (str(PROJECT_ROOT), str(SRC_DIR)):
         sys.path.insert(0, path)
 
 import config  # noqa: E402
-from macro_daemon.autoclicker import Autoclicker  # noqa: E402
+from macro_daemon.autoclicker import Autoclicker, LoggingNotifier  # noqa: E402
+from macro_daemon.main import DaemonController, load_config_from_path  # noqa: E402
 from macro_daemon.devices import (  # noqa: E402
     build_virtual_capabilities,
     grab_devices,
@@ -656,6 +658,170 @@ class TestMacroDSLAndRunner(unittest.IsolatedAsyncioTestCase):
         await runner.stop()
         self.assertNotIn(ecodes.KEY_W, pressed)
         self.assertIn((ecodes.EV_KEY, ecodes.KEY_W, 0), [c.args for c in uinput.write.call_args_list])
+
+
+class TestHotReloadAndController(unittest.TestCase):
+    """Verify Phase 5 live config reloading, rollback, file watching, and stuck-key safety."""
+
+    def _write_temp_config(self, path: Path, body: str) -> None:
+        header = (
+            f"import sys\n"
+            f"sys.path.insert(0, {str(SRC_DIR)!r})\n"
+            "from macro_daemon.profiles import AutoclickerRule, ProfileConfig, WindowMatcher\n"
+            "VIRTUAL_DEVICE_NAME = 'test-uinput'\n"
+            "WINDOW_POLL_INTERVAL_SEC = 0.25\n"
+            "GRAB_DEVICES = True\n"
+            "NOTIFY_SEND = False\n"
+            "AUTO_RELOAD = True\n"
+            "RELOAD_INTERVAL_SEC = 0.5\n"
+        )
+        path.write_text(header + body, encoding="utf-8")
+
+    def test_live_reload_updates_modules_and_preserves_held_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.py"
+            self._write_temp_config(
+                cfg_path,
+                "SUSPEND_KEY = 'f3'\n"
+                "GLOBAL_PROFILE = ProfileConfig(name='global', key_remaps={'t': 'y'})\n"
+                "WINDOW_PROFILES = ()\n",
+            )
+            initial = load_config_from_path(cfg_path)
+            uinput = MagicMock()
+            pressed: set[int] = set()
+            notifier = LoggingNotifier(use_notify_send=False)
+            autoclicker = Autoclicker(uinput=uinput, rule=initial.global_profile.autoclicker, notifier=notifier)
+            runner = MacroRunner(uinput=uinput, pressed_keys=pressed)
+            remapper = Remapper(
+                uinput=uinput,
+                profile=initial.global_profile,
+                macro_runner=runner,
+                pressed_keys=pressed,
+                suspend_chord=initial.suspend_chord,
+                grab_enabled=True,
+            )
+
+            def _on_change(next_p):
+                remapper.set_profile(next_p)
+                autoclicker.set_rule(next_p.autoclicker)
+
+            watcher = WindowWatcher(
+                global_profile=initial.global_profile,
+                window_profiles=initial.window_profiles,
+                on_profile_change=_on_change,
+            )
+            controller = DaemonController(
+                config_path=cfg_path,
+                initial_config=initial,
+                window_watcher=watcher,
+                remapper=remapper,
+                autoclicker=autoclicker,
+                notifier=notifier,
+            )
+
+            # Hold 't' (currently mapped to 'y') before hot-reload
+            self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_T, 1)))
+            self.assertIn(ecodes.KEY_Y, pressed)
+
+            # Edit config on disk: change t -> z, suspend -> f4, and enable autoclicker
+            self._write_temp_config(
+                cfg_path,
+                "SUSPEND_KEY = 'f4'\n"
+                "GLOBAL_PROFILE = ProfileConfig(\n"
+                "    name='global',\n"
+                "    key_remaps={'t': 'z'},\n"
+                "    autoclicker=AutoclickerRule(enabled=True, cps=20.0, notify=False),\n"
+                ")\n"
+                "WINDOW_PROFILES = ()\n",
+            )
+            self.assertTrue(controller.reload())
+            self.assertIsNotNone(autoclicker.active_rule)
+            self.assertEqual(autoclicker.active_rule.cps, 20.0)
+
+            # Releasing 't' must still release 'y' (not 'z'!)
+            self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_T, 0)))
+            self.assertNotIn(ecodes.KEY_Y, pressed)
+            self.assertIn((ecodes.EV_KEY, ecodes.KEY_Y, 0), [c.args for c in uinput.write.call_args_list])
+
+            # New press of 't' now maps to 'z'
+            self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_T, 1)))
+            self.assertIn(ecodes.KEY_Z, pressed)
+            remapper.handle_event(_ev(ecodes.KEY_T, 0))
+
+            # New suspend key F4 works
+            self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_F4, 1)))
+            self.assertTrue(remapper.suspended)
+
+    def test_broken_config_rolls_back_and_file_watch_detects_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.py"
+            self._write_temp_config(
+                cfg_path,
+                "SUSPEND_KEY = 'f3'\n"
+                "GLOBAL_PROFILE = ProfileConfig(name='global', key_remaps={'a': 'b'})\n"
+                "WINDOW_PROFILES = ()\n",
+            )
+            initial = load_config_from_path(cfg_path)
+            uinput = MagicMock()
+            pressed: set[int] = set()
+            notifier = LoggingNotifier(use_notify_send=False)
+            autoclicker = Autoclicker(uinput=uinput, rule=initial.global_profile.autoclicker, notifier=notifier)
+            runner = MacroRunner(uinput=uinput, pressed_keys=pressed)
+            remapper = Remapper(
+                uinput=uinput,
+                profile=initial.global_profile,
+                macro_runner=runner,
+                pressed_keys=pressed,
+                suspend_chord=initial.suspend_chord,
+            )
+            watcher = WindowWatcher(
+                global_profile=initial.global_profile,
+                window_profiles=initial.window_profiles,
+                on_profile_change=remapper.set_profile,
+            )
+            controller = DaemonController(
+                config_path=cfg_path,
+                initial_config=initial,
+                window_watcher=watcher,
+                remapper=remapper,
+                autoclicker=autoclicker,
+                notifier=notifier,
+            )
+
+            # No file change yet -> False
+            self.assertFalse(controller.check_file_changed())
+
+            # Write invalid syntax -> reload fails cleanly and keeps 'a' -> 'b'
+            cfg_path.write_text("def broken(:\n", encoding="utf-8")
+            self.assertFalse(controller.reload())
+            self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_A, 1)))
+            self.assertIn(ecodes.KEY_B, pressed)
+            remapper.handle_event(_ev(ecodes.KEY_A, 0))
+
+            # Write invalid key -> reload fails cleanly and keeps 'a' -> 'b'
+            self._write_temp_config(
+                cfg_path,
+                "SUSPEND_KEY = 'f3'\n"
+                "GLOBAL_PROFILE = ProfileConfig(name='global', key_remaps={'a': 'bad_key'})\n"
+                "WINDOW_PROFILES = ()\n",
+            )
+            self.assertFalse(controller.reload())
+
+            # Write valid updated file and ensure check_file_changed triggers once
+            self._write_temp_config(
+                cfg_path,
+                "SUSPEND_KEY = 'f3'\n"
+                "GLOBAL_PROFILE = ProfileConfig(name='global', key_remaps={'a': 'c'})\n"
+                "WINDOW_PROFILES = ()\n",
+            )
+            # Ensure mtime_ns differs even on fast tmpfs
+            old_mtime = controller._last_mtime_ns or 0  # noqa: SLF001
+            import os
+            os.utime(cfg_path, ns=(old_mtime + 1_000_000, old_mtime + 1_000_000))
+            self.assertTrue(controller.check_file_changed())
+            self.assertFalse(controller.check_file_changed())
+            self.assertTrue(remapper.handle_event(_ev(ecodes.KEY_A, 1)))
+            self.assertIn(ecodes.KEY_C, pressed)
 
 
 if __name__ == "__main__":
