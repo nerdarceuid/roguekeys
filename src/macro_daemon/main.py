@@ -7,6 +7,7 @@ import asyncio
 import logging
 import signal
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 import config as default_config_module  # noqa: E402
 from macro_daemon.autoclicker import Autoclicker, LoggingNotifier  # noqa: E402
+from macro_daemon.desktop import install_desktop_entry, resolve_config_path  # noqa: E402
 from macro_daemon.devices import (  # noqa: E402
     check_permissions,
     create_virtual_device,
@@ -32,9 +34,11 @@ from macro_daemon.devices import (  # noqa: E402
 from macro_daemon.keys import KeyChord, KeySpec, resolve_chord  # noqa: E402
 from macro_daemon.macros import DEFAULT_MACROS, MacroRunner  # noqa: E402
 from macro_daemon.profiles import (  # noqa: E402
+    OverlayConfig,
     ProfileConfig,
     ResolvedProfile,
     validate_and_resolve_profiles,
+    validate_overlay_config,
 )
 from macro_daemon.remapper import Remapper  # noqa: E402
 from macro_daemon.window import WindowWatcher  # noqa: E402
@@ -56,8 +60,20 @@ class LoadedConfig:
     notify_send: bool
     auto_reload: bool
     reload_interval_sec: float
+    overlay: OverlayConfig
     global_profile: ResolvedProfile
     window_profiles: tuple[ResolvedProfile, ...]
+
+
+@dataclass(frozen=True)
+class DaemonHooks:
+    """Optional integration callbacks for a GUI tray/overlay host."""
+
+    on_ready: Callable[[DaemonController, asyncio.AbstractEventLoop], None] | None = None
+    on_status_change: Callable[[bool, bool, str], None] | None = None
+    on_overlay_change: Callable[[OverlayConfig], None] | None = None
+    external_stop_event: asyncio.Event | None = None
+    install_signal_handlers: bool = True
 
 
 def _validate_namespace(ns: dict[str, Any]) -> LoadedConfig:
@@ -83,6 +99,11 @@ def _validate_namespace(ns: dict[str, Any]) -> LoadedConfig:
         raise ValueError("SUSPEND_KEY must be defined.")
     suspend_chord = resolve_chord(suspend_key_label)
 
+    overlay_cfg = ns.get("OVERLAY", OverlayConfig())
+    if not isinstance(overlay_cfg, OverlayConfig):
+        raise ValueError("OVERLAY must be an OverlayConfig instance.")
+    overlay = validate_overlay_config(overlay_cfg)
+
     global_profile_cfg = ns.get("GLOBAL_PROFILE")
     if not isinstance(global_profile_cfg, ProfileConfig):
         raise ValueError("GLOBAL_PROFILE must be a ProfileConfig instance.")
@@ -102,6 +123,7 @@ def _validate_namespace(ns: dict[str, Any]) -> LoadedConfig:
         notify_send=bool(ns.get("NOTIFY_SEND", True)),
         auto_reload=bool(ns.get("AUTO_RELOAD", True)),
         reload_interval_sec=float(reload_interval),
+        overlay=overlay,
         global_profile=global_profile,
         window_profiles=window_profiles,
     )
@@ -132,7 +154,7 @@ def _warn_unregistered_macros(loaded: LoadedConfig) -> None:
 
 
 class DaemonController:
-    """Coordinates live config hot-reload and file-watch polling with safe rollback."""
+    """Coordinates live config hot-reload, suspend control, and file-watch polling."""
 
     def __init__(
         self,
@@ -142,6 +164,8 @@ class DaemonController:
         remapper: Remapper,
         autoclicker: Autoclicker,
         notifier: LoggingNotifier,
+        on_overlay_change: Callable[[OverlayConfig], None] | None = None,
+        on_status_change: Callable[[bool, bool, str], None] | None = None,
     ) -> None:
         self._config_path = config_path
         self._current_config = initial_config
@@ -149,6 +173,8 @@ class DaemonController:
         self._remapper = remapper
         self._autoclicker = autoclicker
         self._notifier = notifier
+        self._on_overlay_change = on_overlay_change
+        self._on_status_change = on_status_change
 
         self._last_mtime_ns: int | None = self._read_mtime_ns()
         self._notify_tasks: set[asyncio.Task[None]] = set()
@@ -158,6 +184,24 @@ class DaemonController:
     def current_config(self) -> LoadedConfig:
         """Return the currently active validated configuration."""
         return self._current_config
+
+    @property
+    def config_path(self) -> Path:
+        """Return the active config file path."""
+        return self._config_path
+
+    def toggle_suspend(self) -> bool:
+        """Toggle global suspend state cleanly."""
+        return self._remapper.toggle_suspended()
+
+    def _emit_status(self) -> None:
+        """Push current autoclicker/suspend/profile state to any attached listener."""
+        if self._on_status_change is not None:
+            self._on_status_change(
+                self._autoclicker.enabled,
+                self._remapper.suspended,
+                self._window_watcher.active_profile.name,
+            )
 
     def _read_mtime_ns(self) -> int | None:
         """Return config_path nanosecond modification time, or None if unavailable."""
@@ -208,6 +252,10 @@ class DaemonController:
 
         self._current_config = next_config
         self._last_mtime_ns = self._read_mtime_ns()
+        if self._on_overlay_change is not None:
+            self._on_overlay_change(next_config.overlay)
+        self._emit_status()
+
         LOGGER.info("Reloaded config cleanly (active profile=%s).", active_profile.name)
         self._emit_notification("RogueKeys", f"Config reloaded (profile: {active_profile.name})")
         return True
@@ -266,14 +314,22 @@ async def _read_device_loop(
         raise
 
 
-async def run_daemon(*, grab: bool = True, watch: bool = True) -> int:
-    """Start the Wayland AutoHotkey daemon until SIGINT/SIGTERM."""
-    config_path = Path(getattr(default_config_module, "__file__", DEFAULT_CONFIG_PATH))
+async def run_daemon(
+    *,
+    grab: bool | None = None,
+    watch: bool = True,
+    config_path: Path | None = None,
+    hooks: DaemonHooks | None = None,
+) -> int:
+    """Start the Wayland AutoHotkey daemon until stopped."""
+    resolved_config_path = resolve_config_path(config_path, DEFAULT_CONFIG_PATH)
     try:
-        loaded = load_config_from_path(config_path)
+        loaded = load_config_from_path(resolved_config_path)
     except Exception as exc:
-        LOGGER.error("Invalid configuration: %s", exc)
+        LOGGER.error("Invalid configuration (%s): %s", resolved_config_path, exc)
         return 1
+
+    effective_grab = loaded.grab_devices if grab is None else grab
 
     _warn_unregistered_macros(loaded)
 
@@ -302,18 +358,34 @@ async def run_daemon(*, grab: bool = True, watch: bool = True) -> int:
             extra_key_codes=extra_keys,
         )
 
+        active_hooks = hooks or DaemonHooks()
+
+        def _notify_status() -> None:
+            if (
+                active_hooks.on_status_change is not None
+                and autoclicker is not None
+                and window_watcher is not None
+            ):
+                active_hooks.on_status_change(
+                    autoclicker.enabled,
+                    remapper.suspended,
+                    window_watcher.active_profile.name,
+                )
+
         notifier = LoggingNotifier(use_notify_send=loaded.notify_send)
         autoclicker = Autoclicker(
             uinput=uinput,
             rule=loaded.global_profile.autoclicker,
             notifier=notifier,
             pressed_keys=pressed_keys,
+            on_toggle=lambda _enabled: _notify_status(),
         )
         macro_runner = MacroRunner(uinput=uinput, pressed_keys=pressed_keys)
 
         def _on_suspend_change(is_suspended: bool) -> None:
             if autoclicker is not None:
                 autoclicker.set_suspended(is_suspended)
+            _notify_status()
 
         remapper = Remapper(
             uinput=uinput,
@@ -321,7 +393,7 @@ async def run_daemon(*, grab: bool = True, watch: bool = True) -> int:
             macro_runner=macro_runner,
             pressed_keys=pressed_keys,
             suspend_chord=loaded.suspend_chord,
-            grab_enabled=grab,
+            grab_enabled=effective_grab,
             on_suspend_change=_on_suspend_change,
         )
 
@@ -329,6 +401,7 @@ async def run_daemon(*, grab: bool = True, watch: bool = True) -> int:
             remapper.set_profile(next_profile)
             if autoclicker is not None:
                 autoclicker.set_rule(next_profile.autoclicker)
+            _notify_status()
 
         window_watcher = WindowWatcher(
             global_profile=loaded.global_profile,
@@ -338,29 +411,32 @@ async def run_daemon(*, grab: bool = True, watch: bool = True) -> int:
         )
 
         controller = DaemonController(
-            config_path=config_path,
+            config_path=resolved_config_path,
             initial_config=loaded,
             window_watcher=window_watcher,
             remapper=remapper,
             autoclicker=autoclicker,
             notifier=notifier,
+            on_overlay_change=active_hooks.on_overlay_change,
+            on_status_change=active_hooks.on_status_change,
         )
 
-        if grab:
+        if effective_grab:
             try:
                 grabbed_devices = grab_devices(devices)
             except OSError as exc:
                 LOGGER.error("Failed to grab input devices: %s", exc)
                 return 1
         else:
-            LOGGER.warning("Running with --no-grab: unmapped pass-through disabled.")
+            LOGGER.warning("Running without device grab: unmapped pass-through disabled.")
 
-        stop_event = asyncio.Event()
+        stop_event = active_hooks.external_stop_event or asyncio.Event()
         loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, stop_event.set)
-        if hasattr(signal, "SIGHUP"):
-            loop.add_signal_handler(signal.SIGHUP, controller.reload)
+        if active_hooks.install_signal_handlers:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                loop.add_signal_handler(sig, stop_event.set)
+            if hasattr(signal, "SIGHUP"):
+                loop.add_signal_handler(signal.SIGHUP, controller.reload)
 
         window_watcher.start()
         if watch and loaded.auto_reload:
@@ -374,10 +450,17 @@ async def run_daemon(*, grab: bool = True, watch: bool = True) -> int:
             for dev in devices
         ]
 
+        if active_hooks.on_overlay_change is not None:
+            active_hooks.on_overlay_change(loaded.overlay)
+        _notify_status()
+        if active_hooks.on_ready is not None:
+            active_hooks.on_ready(controller, loop)
+
         LOGGER.info(
-            "Daemon started (profile=%s, grab=%s, auto_reload=%s, suspend=%s). Press Ctrl+C to exit.",
+            "Daemon started (config=%s, profile=%s, grab=%s, auto_reload=%s, suspend=%s).",
+            resolved_config_path,
             window_watcher.active_profile.name,
-            grab,
+            effective_grab,
             watch and loaded.auto_reload,
             loaded.suspend_key_label,
         )
@@ -415,9 +498,15 @@ async def run_daemon(*, grab: bool = True, watch: bool = True) -> int:
                 pass
 
 
-def _cmd_list_devices() -> int:
+def _cmd_list_devices(config_path: Path | None) -> int:
     """Print connected input devices excluding our virtual UInput device."""
-    devices = list_input_devices(default_config_module.VIRTUAL_DEVICE_NAME)
+    resolved = resolve_config_path(config_path, DEFAULT_CONFIG_PATH)
+    try:
+        virtual_name = load_config_from_path(resolved).virtual_device_name
+    except Exception:
+        virtual_name = default_config_module.VIRTUAL_DEVICE_NAME
+
+    devices = list_input_devices(virtual_name)
     if not devices:
         print("No readable input devices found.")
         return 1
@@ -428,18 +517,23 @@ def _cmd_list_devices() -> int:
     return 0
 
 
-def _cmd_validate_config() -> int:
+def _cmd_validate_config(config_path: Path | None) -> int:
     """Validate config.py and print resolved profile summary."""
-    config_path = Path(getattr(default_config_module, "__file__", DEFAULT_CONFIG_PATH))
+    resolved = resolve_config_path(config_path, DEFAULT_CONFIG_PATH)
     try:
-        loaded = load_config_from_path(config_path)
+        loaded = load_config_from_path(resolved)
     except Exception as exc:
-        print(f"FAIL: {exc}")
+        print(f"FAIL ({resolved}): {exc}")
         return 1
 
+    print(f"OK: config={resolved}")
     print(
         f"OK: suspend_hotkey={loaded.suspend_key_label!r} "
         f"(key={loaded.suspend_chord.key}, mods={sorted(loaded.suspend_chord.modifiers)})"
+    )
+    print(
+        f"OK: overlay enabled={loaded.overlay.enabled} "
+        f"size={loaded.overlay.width}x{loaded.overlay.height} anchor={loaded.overlay.anchor!r}"
     )
     print(
         f"OK: global profile {loaded.global_profile.name!r} "
@@ -459,7 +553,13 @@ def build_parser() -> argparse.ArgumentParser:
     """Construct the CLI argument parser."""
     parser = argparse.ArgumentParser(
         prog="macro-daemon",
-        description="Native Wayland AutoHotkey-like input automation daemon.",
+        description="RogueKeys: native Wayland AutoHotkey-like input automation daemon.",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to config.py (defaults to ~/.config/roguekeys/config.py if present, else repo config.py).",
     )
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument(
@@ -475,12 +575,22 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument(
         "--validate-config",
         action="store_true",
-        help="Validate config.py profiles, key names, and regex matchers.",
+        help="Validate config.py profiles, key names, overlay, and regex matchers.",
+    )
+    group.add_argument(
+        "--install-desktop",
+        action="store_true",
+        help="Install ~/.local/share/applications/roguekeys.desktop for on-demand launch.",
     )
     group.add_argument(
         "--run",
         action="store_true",
-        help="Run the Wayland AutoHotkey daemon.",
+        help="Run the Wayland AutoHotkey daemon in the terminal.",
+    )
+    group.add_argument(
+        "--gui",
+        action="store_true",
+        help="Launch RogueKeys with PyQt6 System Tray and floating status overlay.",
     )
     parser.add_argument(
         "--no-grab",
@@ -506,15 +616,31 @@ def cli_entrypoint() -> int:
     if args.check_perms:
         return 0 if check_permissions() else 1
     if args.list_devices:
-        return _cmd_list_devices()
+        return _cmd_list_devices(args.config)
     if args.validate_config:
-        return _cmd_validate_config()
+        return _cmd_validate_config(args.config)
+    if args.install_desktop:
+        desktop_file = install_desktop_entry(
+            project_root=_PROJECT_ROOT,
+            config_path=args.config.expanduser().resolve() if args.config else None,
+        )
+        print(f"OK: Installed desktop launcher at {desktop_file}")
+        return 0
     if args.run:
         return asyncio.run(
             run_daemon(
-                grab=default_config_module.GRAB_DEVICES and not args.no_grab,
+                grab=False if args.no_grab else None,
                 watch=not args.no_watch,
+                config_path=args.config,
             )
+        )
+    if args.gui:
+        from macro_daemon.gui import run_gui
+
+        return run_gui(
+            grab=False if args.no_grab else None,
+            watch=not args.no_watch,
+            config_path=args.config,
         )
     return 0
 
