@@ -10,6 +10,10 @@ RogueKeys is a lightweight, native Wayland input automation and keybinding daemo
 - **Configurable Rapid-Fire / Autoclicker:** Toggle rapid clicking on any trigger key or mouse button with customizable CPS and randomized jitter.
 - **Safety & Context Controls:** Global suspend/resume hotkey, optional per-profile pause keys (e.g., pausing remaps while typing in chat), and guaranteed device ungrabbing + key release on `SIGINT`/`SIGTERM`.
 
+## Documentation
+
+See the full [User Guide](docs/USER_GUIDE.md) for detailed configuration examples (remaps, modifier chords, per-window profiles, `tap`/`click`/`sleep`/`rand_sleep` macros, autoclicker jitter/hold-delay, overlay customization, and multi-config presets).
+
 ## Requirements
 
 - Linux with Wayland compositor (tested target: CachyOS / KDE Plasma 6)
@@ -48,9 +52,17 @@ The daemon reads raw input devices (`/dev/input/event*`) and writes virtual even
   ```fish
   PYTHONPATH=src python3 -m macro_daemon.main --list-devices
   ```
-- **Run the daemon:**
+- **Run the daemon (terminal):**
   ```fish
   PYTHONPATH=src python3 -m macro_daemon.main --run
+  ```
+- **Run with System Tray & Floating Overlay (`PyQt6`):**
+  ```fish
+  PYTHONPATH=src python3 -m macro_daemon.main --gui
+  ```
+- **Validate config:**
+  ```fish
+  PYTHONPATH=src python3 -m macro_daemon.main --validate-config
   ```
 
 ## Troubleshooting
